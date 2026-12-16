@@ -815,10 +815,18 @@ class PreviewRuntimeCase(unittest.IsolatedAsyncioTestCase):
         )
 
         for expected_delay, expected_calls in ((60, 2), (120, 3), (200, 4), (200, 5)):
+            due = self.clock() + expected_delay
+            await _wait_until(
+                lambda: any(deadline == due for deadline, _ in self.clock.sleeps)
+            )
             await self.clock.advance(expected_delay - 1)
             manager.observe_cycle((self.observation(),))
             await _settle()
+            self.assertEqual(len(self.provider.create_calls), expected_calls - 1)
             await self.clock.advance(1)
+            # The real SQLite worker may still be reading participants at this
+            # virtual timestamp. Keep the clock fixed until the call arrives.
+            await _wait_until(lambda: len(self.provider.create_calls) == expected_calls)
             self.assertEqual(len(self.provider.create_calls), expected_calls)
             await _wait_until(
                 lambda expected=expected_calls: (
@@ -1136,9 +1144,11 @@ class PreviewRuntimeCase(unittest.IsolatedAsyncioTestCase):
         manager.observe_cycle((self.observation(),))
         await _wait_until(lambda: len(self.provider.open_calls) == 1)
         await _wait_until(lambda: len(self.clock.sleeps) == 1)
+        self.assertEqual(self.clock.sleeps[0][0], self.clock() + 75)
         await self.clock.advance(74)
         self.assertEqual(self.provider.create_calls, [])
         await self.clock.advance(1)
+        await _wait_until(lambda: len(self.provider.create_calls) == 1)
         self.assertEqual(len(self.provider.create_calls), 1)
 
     async def test_first_local_upload_file_id_is_reused_for_remaining_destinations(self) -> None:
