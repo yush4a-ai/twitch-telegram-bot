@@ -13,7 +13,7 @@ import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import aiosqlite
 from cryptography.fernet import Fernet, InvalidToken
@@ -727,6 +727,28 @@ class Database:
         await self._migrate_broadcast_leases()
         await self._migrate_dialogue_attachments()
         await self._migrate_notification_digest()
+        await self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS live_send_attempts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, "
+            "twitch_login TEXT NOT NULL, logical_stream_id TEXT NOT NULL, "
+            "state TEXT NOT NULL CHECK(state IN ('unknown','confirmed','attached')), "
+            "message_id INTEGER, updated_at REAL NOT NULL)"
+        )
+        await self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_live_send_open ON live_send_attempts "
+            "(chat_id,twitch_login,logical_stream_id) WHERE state != 'attached'"
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_send_session ON live_send_attempts "
+            "(chat_id,twitch_login,logical_stream_id)"
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_live_send_time ON live_send_attempts(updated_at)"
+        )
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version,applied_at) "
+            "VALUES ('r12_001_live_send_attempts',?)", (time.time(),)
+        )
         await migrate_plus_payments(self.conn, now=time.time())
         await self.conn.execute(
             "CREATE TABLE IF NOT EXISTS telegram_update_inbox ("
@@ -734,6 +756,10 @@ class Database:
             "status TEXT NOT NULL CHECK(status IN ('received','processing','done','unknown')), "
             "payload TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
             "PRIMARY KEY(bot_id,update_id)) WITHOUT ROWID"
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_financial_pending ON telegram_update_inbox(created_at) "
+            "WHERE kind='financial' AND status!='done'"
         )
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_telegram_inbox_pending "
@@ -783,12 +809,21 @@ class Database:
         )
         await self.conn.commit()
 
-    async def pending_telegram_updates(self, bot_id, *, limit, after_id=-1):
+    async def pending_telegram_updates(
+        self, bot_id, *, limit, after_id=-1, financial_before=None,
+    ):
+        query = ("SELECT update_id, kind, payload FROM telegram_update_inbox "
+                 "WHERE bot_id=? AND status='received' AND update_id>? ")
+        params = [bot_id, after_id]
+        if financial_before is not None:
+            # Retry a recent failure after a short delay, then at most hourly.
+            query += ("AND kind='financial' AND updated_at<=? "
+                      "AND (updated_at-created_at<600 OR updated_at<=?) ")
+            params.extend((financial_before, financial_before - 3600))
         rows = await (await self.conn.execute(
-            "SELECT payload FROM telegram_update_inbox WHERE bot_id=? AND status='received' "
-            "AND update_id>? ORDER BY update_id LIMIT ?", (bot_id, after_id, limit),
+            query + "ORDER BY update_id LIMIT ?", [*params, limit],
         )).fetchall()
-        return [self._decrypt_token(row[0]) for row in rows]
+        return [(uid, kind, self._decrypt_token(payload)) for uid, kind, payload in rows]
 
     async def _migrate_growth_attribution_schema(self) -> None:
         await self.conn.execute(
@@ -1022,21 +1057,21 @@ class Database:
             "VALUES ('admin_006_notification_digest', ?)", (time.time(),)
         )
 
+    @_serialized
     async def queue_notification_digest(
         self, chat_id: int, twitch_login: str, logical_stream_id: str,
         title: str, game_name: str | None, viewer_count: int, *, now: float,
     ) -> bool:
         """Кладёт событие в сводку. Повтор того же эфира ничего не меняет."""
-        async with self._write_lock:
-            cursor = await self.conn.execute(
-                "INSERT OR IGNORE INTO notification_digest "
-                "(chat_id, twitch_login, logical_stream_id, title, game_name, "
-                "viewer_count, queued_at, sent_at) VALUES (?,?,?,?,?,?,?,NULL)",
-                (chat_id, twitch_login, logical_stream_id, title, game_name,
-                 int(viewer_count), now),
-            )
-            await self.conn.commit()
-            return bool(cursor.rowcount)
+        cursor = await self.conn.execute(
+            "INSERT OR IGNORE INTO notification_digest "
+            "(chat_id, twitch_login, logical_stream_id, title, game_name, "
+            "viewer_count, queued_at, sent_at) VALUES (?,?,?,?,?,?,?,NULL)",
+            (chat_id, twitch_login, logical_stream_id, title, game_name,
+             int(viewer_count), now),
+        )
+        await self.conn.commit()
+        return bool(cursor.rowcount)
 
     async def list_due_notification_digests(
         self, *, now: float, window_seconds: float, limit: int = 200,
@@ -1059,6 +1094,24 @@ class Database:
             (now - window_seconds, now - wait_limit, limit),
         )
         return [int(row[0]) for row in await cursor.fetchall()]
+
+    async def digest_starts(self) -> set[tuple[int, str, str]]:
+        rows = await self.conn.execute(
+            "SELECT d.chat_id,d.twitch_login,d.logical_stream_id FROM notification_digest d "
+            "JOIN tracked_channels t ON t.chat_id=d.chat_id AND t.twitch_login=d.twitch_login "
+            "AND t.last_stream_id=d.logical_stream_id"
+        )
+        return set(await rows.fetchall())
+
+    async def active_digest_entries(self, chat_id: int):
+        rows = await self.conn.execute(
+            "SELECT d.id,d.twitch_login,d.title,d.game_name,d.viewer_count,"
+            "COALESCE(t.is_live AND t.notify_enabled AND t.last_stream_id=d.logical_stream_id,0) "
+            "FROM notification_digest d LEFT JOIN tracked_channels t "
+            "ON t.chat_id=d.chat_id AND t.twitch_login=d.twitch_login "
+            "WHERE d.chat_id=? AND d.sent_at IS NULL ORDER BY d.queued_at,d.id", (chat_id,),
+        )
+        return await rows.fetchall()
 
     async def notification_digest_entries(
         self, chat_id: int, *, limit: int
@@ -1083,26 +1136,26 @@ class Database:
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    @_serialized
     async def mark_notification_digest_sent(
         self, ids: list[int], *, now: float
     ) -> None:
         if not ids:
             return
         placeholders = ",".join("?" for _ in ids)
-        async with self._write_lock:
-            await self.conn.execute(
-                f"UPDATE notification_digest SET sent_at = ? WHERE id IN ({placeholders})",
-                (now, *ids),
-            )
-            await self.conn.commit()
+        await self.conn.execute(
+            f"UPDATE notification_digest SET sent_at = ? WHERE id IN ({placeholders})",
+            (now, *ids),
+        )
+        await self.conn.commit()
 
+    @_serialized
     async def drop_notification_digest_chat(self, chat_id: int) -> None:
         """Снимает накопленное: человек отписался или заблокировал бота."""
-        async with self._write_lock:
-            await self.conn.execute(
-                "DELETE FROM notification_digest WHERE chat_id = ?", (chat_id,)
-            )
-            await self.conn.commit()
+        await self.conn.execute(
+            "DELETE FROM notification_digest WHERE chat_id = ?", (chat_id,)
+        )
+        await self.conn.commit()
 
     async def _migrate_viewer_schema(self) -> None:
         await self.conn.execute(
@@ -2422,10 +2475,10 @@ class Database:
             "twitch_login=excluded.twitch_login, verified_at=excluded.verified_at",
             (broadcaster_id, telegram_user_id, twitch_login.lower(), verified_at),
         )
-        await self.conn.commit()
         await self._move_streamer_plus_to_new_channel(
             telegram_user_id, broadcaster_id, verified_at,
         )
+        await self.conn.commit()
         return True
 
     @_serialized
@@ -2469,7 +2522,6 @@ class Database:
             return
         cursor = await self.conn.execute("SELECT broadcaster_id FROM streamer_identities")
         taken = {row[0] for row in await cursor.fetchall()}
-        moved = False
         for grant_id, subject_id in grants:
             if subject_id == broadcaster_id or subject_id in taken:
                 continue
@@ -2481,9 +2533,6 @@ class Database:
                 "INSERT INTO entitlement_events(grant_id,action,actor_telegram_id,happened_at) "
                 "VALUES (?,'grant',0,?)", (grant_id, now),
             )
-            moved = True
-        if moved:
-            await self.conn.commit()
 
     async def get_streamer_identity(self, telegram_user_id: int) -> tuple[str, str] | None:
         cursor = await self.conn.execute(
@@ -3340,6 +3389,9 @@ class Database:
         return result
 
     async def _remove_channel_rows(self, chat_id: int, twitch_login: str) -> bool:
+        await self.conn.execute(
+            "DELETE FROM notification_digest WHERE chat_id=? AND twitch_login=?", (chat_id, twitch_login),
+        )
         cursor = await self.conn.execute(
             "DELETE FROM tracked_channels WHERE chat_id = ? AND twitch_login = ?",
             (chat_id, twitch_login),
@@ -3384,6 +3436,7 @@ class Database:
             "DELETE FROM tracked_channels WHERE chat_id = ?", (chat_id,)
         )
         removed = cursor.rowcount
+        await self.conn.execute("DELETE FROM notification_digest WHERE chat_id=?", (chat_id,))
         await self.conn.execute('DELETE FROM viewer_unfollow_undo WHERE telegram_user_id=?', (chat_id,))
         if chat_id > 0:
             await self.conn.execute(
@@ -3448,9 +3501,18 @@ class Database:
         self, telegram_user_id: int, *, now: float | None = None,
     ) -> list[tuple[str, bool, bool, float | None, bool]]:
         """Own viewer rows with the last confirmed live observation timestamp."""
+        return await self._personal_channels(telegram_user_id, now=now, media=False)
+
+    async def list_personal_channels_with_media(
+        self, telegram_user_id: int,
+    ) -> list[tuple[str, bool, bool, float | None, bool, str, bool]]:
+        return await self._personal_channels(telegram_user_id, now=None, media=True)
+
+    async def _personal_channels(self, telegram_user_id: int, *, now: float | None, media: bool):
+        columns = ",t.last_message_kind,t.media_transition_pending" if media else ""
         cursor = await self.conn.execute(
             "SELECT t.twitch_login,t.notify_enabled,t.is_live,t.last_seen_live_at, "
-            "COALESCE(p.priority,0),t.added_at "
+            f"COALESCE(p.priority,0),t.added_at{columns} "
             "FROM tracked_channels t LEFT JOIN viewer_plan_priority p "
             "ON p.telegram_user_id=t.chat_id AND p.twitch_login=t.twitch_login "
             "WHERE t.chat_id=? ORDER BY COALESCE(p.priority,0),t.added_at,t.twitch_login",
@@ -3461,6 +3523,7 @@ class Database:
                  else FREE_VIEWER_CHANNEL_LIMIT)
         result = [
             (row[0], bool(row[1]), bool(row[2]), row[3], index >= limit)
+            + ((row[6], bool(row[7])) if media else ())
             for index, row in enumerate(rows)
         ]
         return sorted(result, key=lambda row: row[0])
@@ -4548,6 +4611,7 @@ class Database:
         queued_go_live: bool = False,
         preserve_live_message: bool = False,
         broadcaster_id: str | None = None,
+        attach_live_send: bool = False,
     ) -> None:
         # при старте нового стрима (is_live=True и меняется stream_id) обнуляем накопленную
         # сумму зрителей — CASE проверяет, отличается ли stream_id от того, что уже в базе.
@@ -4605,6 +4669,8 @@ class Database:
                 chat_id, twitch_login,
             ),
         )
+        if attach_live_send and is_live and message_id is not None and cursor.rowcount:
+            await self._attach_live_send(chat_id, twitch_login, stream_id, message_id)
         if queued_go_live and cursor.rowcount > 0:
             if not is_live or stream_id is None or message_id is not None:
                 raise ValueError("queued go-live requires live state without a message")
@@ -4619,6 +4685,50 @@ class Database:
                 (chat_id, twitch_login, stream_id, queued_at, queued_at, queued_at),
             )
         await self.conn.commit()
+
+    @_serialized
+    async def begin_live_send(
+        self, chat_id: int, login: str, stream_id: str,
+    ) -> tuple[int | None, int | None]:
+        """Reserve one send or return the message awaiting attachment after a crash."""
+        key = (chat_id, login, stream_id)
+        cursor = await self.conn.execute(
+            "INSERT OR IGNORE INTO live_send_attempts "
+            "(chat_id,twitch_login,logical_stream_id,state,updated_at) "
+            "SELECT ?,?,?,'unknown',? WHERE EXISTS (SELECT 1 FROM tracked_channels "
+            "WHERE chat_id=? AND twitch_login=? AND notify_enabled=1)",
+            (*key, time.time(), chat_id, login),
+        )
+        if cursor.rowcount:
+            await self.conn.commit()
+            return cursor.lastrowid, None
+        row = await (await self.conn.execute(
+            "SELECT message_id FROM live_send_attempts WHERE chat_id=? AND twitch_login=? "
+            "AND logical_stream_id=? AND state != 'attached'", key,
+        )).fetchone()
+        await self.conn.commit()
+        return None, row[0] if row else None
+
+    @_serialized
+    async def finish_live_send(self, attempt: int, message_id: int | None) -> None:
+        """Release only a definite rejection. Ambiguous failures keep their reservation."""
+        if message_id is None:
+            await self.conn.execute(
+                "DELETE FROM live_send_attempts WHERE id=? AND state='unknown'", (attempt,),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE live_send_attempts SET state='confirmed', message_id=?, updated_at=? "
+                "WHERE id=? AND state='unknown'", (message_id, time.time(), attempt),
+            )
+        await self.conn.commit()
+
+    async def _attach_live_send(self, chat_id, login, stream_id, message_id):
+        await self.conn.execute(
+            "UPDATE live_send_attempts SET state='attached' WHERE chat_id=? AND twitch_login=? "
+            "AND logical_stream_id=? AND state != 'attached' AND message_id=?",
+            (chat_id, login, stream_id, message_id),
+        )
 
     async def snapshot_queued_live_starts(self) -> set[tuple[int, str, str]]:
         cursor = await self.conn.execute(
@@ -4648,6 +4758,7 @@ class Database:
                 (message_id, chat_id, twitch_login, stream_id),
             )
             if cursor.rowcount == 1:
+                await self._attach_live_send(chat_id, twitch_login, stream_id, message_id)
                 await self.conn.execute(
                     "INSERT OR IGNORE INTO streamer_post_events "
                     "(broadcaster_id, chat_id, twitch_login, stream_id, message_id, published_at) "
@@ -4865,8 +4976,41 @@ class Database:
         return [_report_delivery_from_row(tuple(row)) for row in await cursor.fetchall()]
 
     @_serialized
+    async def claim_report_part(
+        self,
+        delivery: ReportDelivery,
+        part: Literal["text", "html"],
+        updated_at: float,
+    ) -> bool:
+        """Commit the retry fence before starting a non-idempotent Telegram send."""
+        ready = {
+            "text": "text_sent = 0",
+            "html": "text_sent = 1 AND report_format = 'full' AND html_sent = 0",
+        }[part]
+        cursor = await self.conn.execute(
+            "UPDATE report_deliveries SET terminal_failed = 1, "
+            "terminal_reason = ?, updated_at = ? "
+            "WHERE source_chat_id = ? AND twitch_login = ? AND stream_id = ? "
+            f"AND recipient_chat_id = ? AND terminal_failed = 0 AND {ready}",
+            (
+                f"{part}_outcome_unknown",
+                updated_at,
+                delivery.source_chat_id,
+                delivery.twitch_login,
+                delivery.stream_id,
+                delivery.recipient_chat_id,
+            ),
+        )
+        await self.conn.commit()
+        return cursor.rowcount == 1
+
+    @_serialized
     async def defer_report_delivery_retry(
-        self, delivery: ReportDelivery, updated_at: float
+        self,
+        delivery: ReportDelivery,
+        updated_at: float,
+        *,
+        claimed_part: Literal["text", "html"] | None = None,
     ) -> None:
         """Сдвигает временно недоступную delivery в конец retry-очереди.
 
@@ -4874,15 +5018,17 @@ class Database:
         перекрывали все более новые отчёты из-за LIMIT в poller.
         """
         await self.conn.execute(
-            "UPDATE report_deliveries SET updated_at = ? "
+            "UPDATE report_deliveries SET updated_at = ?, "
+            "terminal_failed = 0, terminal_reason = NULL "
             "WHERE source_chat_id = ? AND twitch_login = ? AND stream_id = ? "
-            "AND recipient_chat_id = ? AND terminal_failed = 0",
+            "AND recipient_chat_id = ? AND (terminal_failed = 0 OR terminal_reason = ?)",
             (
                 updated_at,
                 delivery.source_chat_id,
                 delivery.twitch_login,
                 delivery.stream_id,
                 delivery.recipient_chat_id,
+                f"{claimed_part}_outcome_unknown" if claimed_part else None,
             ),
         )
         await self.conn.commit()
@@ -4892,9 +5038,11 @@ class Database:
         self, delivery: ReportDelivery, updated_at: float
     ) -> None:
         await self.conn.execute(
-            "UPDATE report_deliveries SET text_sent = 1, updated_at = ? "
+            "UPDATE report_deliveries SET text_sent = 1, updated_at = ?, "
+            "terminal_failed = 0, terminal_reason = NULL "
             "WHERE source_chat_id = ? AND twitch_login = ? AND stream_id = ? "
-            "AND recipient_chat_id = ? AND terminal_failed = 0",
+            "AND recipient_chat_id = ? "
+            "AND (terminal_failed = 0 OR terminal_reason = 'text_outcome_unknown')",
             (
                 updated_at,
                 delivery.source_chat_id,
@@ -4910,9 +5058,11 @@ class Database:
         self, delivery: ReportDelivery, updated_at: float
     ) -> None:
         await self.conn.execute(
-            "UPDATE report_deliveries SET html_sent = 1, updated_at = ? "
+            "UPDATE report_deliveries SET html_sent = 1, updated_at = ?, "
+            "terminal_failed = 0, terminal_reason = NULL "
             "WHERE source_chat_id = ? AND twitch_login = ? AND stream_id = ? "
-            "AND recipient_chat_id = ? AND terminal_failed = 0 AND text_sent = 1",
+            "AND recipient_chat_id = ? AND text_sent = 1 "
+            "AND (terminal_failed = 0 OR terminal_reason = 'html_outcome_unknown')",
             (
                 updated_at,
                 delivery.source_chat_id,
@@ -5361,8 +5511,11 @@ class Database:
     # Таблицы, где строка принадлежит человеку. Порядок не важен: связей с
     # каскадным удалением нет, а транзакция одна.
     _PERSON_BY_USER_ID = (("telegram_user_profiles", "user_id"),
-                          ("known_private_users", "user_id"))
+                          ("known_private_users", "user_id"),
+                          ("broadcast_leases", "user_id"),
+                          ("broadcast_recipients", "user_id"))
     _PERSON_BY_CHAT_ID = (
+        ("notification_digest", "chat_id"), ("live_send_attempts", "chat_id"),
         ("tracked_channels", "chat_id"), ("follow_event_counts", "chat_id"),
         ("stream_samples", "chat_id"), ("stream_history", "chat_id"),
         ("chat_activity_samples", "chat_id"), ("chat_unique_nicks", "chat_id"),
@@ -5615,6 +5768,15 @@ class Database:
             "report_format = 'brief' OR html_sent = 1)))",
             (older_than_ts,),
         )
+        for table in ("live_send_attempts", "notification_digest"):
+            timestamp = "updated_at" if table == "live_send_attempts" else "queued_at"
+            await self.conn.execute(
+                f"DELETE FROM {table} WHERE {timestamp} < ? AND NOT EXISTS ("
+                f"SELECT 1 FROM tracked_channels t WHERE t.chat_id={table}.chat_id "
+                f"AND t.twitch_login={table}.twitch_login "
+                f"AND t.last_stream_id={table}.logical_stream_id)",
+                (older_than_ts,),
+            )
         await self.conn.execute(
             "DELETE FROM notification_jobs WHERE status IN ('done', 'failed') "
             "AND updated_at < ?",
@@ -5736,6 +5898,21 @@ class Database:
         cursor = await self.conn.execute("SELECT twitch_login FROM twitch_user_tokens")
         return [row[0] for row in await cursor.fetchall()]
 
+    async def get_user_token_owner(self, twitch_login: str) -> int | None:
+        """Telegram-пользователь, сохранивший токен этого Twitch-аккаунта."""
+        cursor = await self.conn.execute(
+            "SELECT telegram_user_id FROM twitch_user_tokens WHERE twitch_login = ?",
+            (twitch_login,),
+        )
+        row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            owner_id = int(row[0])
+        except (TypeError, ValueError):
+            return None
+        return owner_id if owner_id > 0 else None
+
     @_serialized
     async def save_user_token(
         self,
@@ -5745,9 +5922,25 @@ class Database:
         refresh_token: str,
         expires_at: float,
         telegram_user_id: int | None = None,
-    ) -> None:
-        """Сохраняет токен Twitch вместе с владельцем: без владельца удаление
-        данных не может найти и убрать токен."""
+        *,
+        expected: tuple[str, str, str, float] | None = None,
+    ) -> bool:
+        """Фоновое обновление заменяет только исходное подключение."""
+        if expected is not None:
+            # Сравниваем расшифрованные значения под блокировкой SQLite.
+            # BEGIN IMMEDIATE защищает и от конкурирующего процесса.
+            await self.conn.execute("BEGIN IMMEDIATE")
+            if await self.get_user_token(twitch_login) != expected:
+                await self.conn.rollback()
+                return False
+            await self.conn.execute(
+                "UPDATE twitch_user_tokens SET access_token=?, refresh_token=?, expires_at=? "
+                "WHERE twitch_login=? AND broadcaster_id=?",
+                (self._encrypt_token(access_token), self._encrypt_token(refresh_token),
+                 expires_at, twitch_login, broadcaster_id),
+            )
+            await self.conn.commit()
+            return True
         await self.conn.execute(
             "INSERT INTO twitch_user_tokens "
             "(twitch_login, broadcaster_id, access_token, refresh_token, expires_at, telegram_user_id) "
@@ -5768,6 +5961,7 @@ class Database:
             ),
         )
         await self.conn.commit()
+        return True
 
     async def get_user_token(
         self, twitch_login: str
@@ -6189,6 +6383,7 @@ class Database:
             "owner": int(owner),
         }
 
+    @_serialized
     async def save_broadcast_campaign(
         self, *, title: str, body: str, created_by: int, now: float,
         campaign_id: int | None = None, image_path: str | None = None,
@@ -6239,6 +6434,7 @@ class Database:
         )
         return dict(zip(keys, row, strict=True))
 
+    @_serialized
     async def try_claim_broadcast_recipient(
         self, campaign_id: int, user_id: int, *, now: float, lease_seconds: float = 300.0,
     ) -> bool:
@@ -6254,12 +6450,18 @@ class Database:
         )
         cursor = await self.conn.execute(
             "INSERT OR IGNORE INTO broadcast_leases(campaign_id, user_id, leased_at) "
-            "VALUES (?, ?, ?)",
-            (int(campaign_id), int(user_id), float(now)),
+            "SELECT r.campaign_id, r.user_id, ? FROM broadcast_recipients r "
+            "JOIN broadcast_campaigns c ON c.id = r.campaign_id "
+            "JOIN known_private_users u ON u.user_id = r.user_id "
+            "WHERE r.campaign_id = ? AND r.user_id = ? AND c.state = 'sending' "
+            "AND r.state = 'pending' AND NOT EXISTS "
+            "(SELECT 1 FROM broadcast_optouts WHERE user_id = r.user_id)",
+            (float(now), int(campaign_id), int(user_id)),
         )
         await self.conn.commit()
         return cursor.rowcount == 1
 
+    @_serialized
     async def clear_broadcast_leases(self, campaign_id: int) -> int:
         """Аренды нужны только на время отправки: после её окончания они мусор."""
         cursor = await self.conn.execute(
@@ -6267,6 +6469,7 @@ class Database:
         await self.conn.commit()
         return int(cursor.rowcount)
 
+    @_serialized
     async def release_broadcast_lease(self, campaign_id: int, user_id: int) -> None:
         await self.conn.execute(
             "DELETE FROM broadcast_leases WHERE campaign_id = ? AND user_id = ?",
@@ -6296,6 +6499,7 @@ class Database:
         )
         return [dict(zip(keys, row, strict=True)) for row in await cursor.fetchall()]
 
+    @_serialized
     async def set_broadcast_image(
         self, campaign_id: int, *, image_path: str | None, image_bytes: int | None,
     ) -> None:
@@ -6305,6 +6509,7 @@ class Database:
         )
         await self.conn.commit()
 
+    @_serialized
     async def set_broadcast_state(
         self, campaign_id: int, state: str, *, now: float,
     ) -> None:
@@ -6317,7 +6522,8 @@ class Database:
             )
         elif state in ("sent", "stopped", "failed"):
             await self.conn.execute(
-                "UPDATE broadcast_campaigns SET state = ?, finished_at = ? WHERE id = ?",
+                "UPDATE broadcast_campaigns SET state = ?, finished_at = ? WHERE id = ? "
+                "AND state != 'stopped'",
                 (state, float(now), int(campaign_id)),
             )
         else:
@@ -6332,6 +6538,7 @@ class Database:
             "SELECT 1 FROM broadcast_optouts WHERE user_id = ?", (int(user_id),))
         return await cursor.fetchone() is not None
 
+    @_serialized
     async def opt_out_broadcast(
         self, user_id: int, *, now: float, reason: str | None = None,
     ) -> None:
@@ -6349,6 +6556,7 @@ class Database:
         )
         await self.conn.commit()
 
+    @_serialized
     async def restore_broadcast_optout(self, user_id: int) -> bool:
         cursor = await self.conn.execute(
             "DELETE FROM broadcast_optouts WHERE user_id = ?", (int(user_id),))
@@ -6365,6 +6573,7 @@ class Database:
         keys = ("user_id", "opted_out_at", "reason", "username", "display_name")
         return [dict(zip(keys, row, strict=True)) for row in await cursor.fetchall()]
 
+    @_serialized
     async def prepare_broadcast_recipients(
         self, campaign_id: int, user_ids: list[int], *, now: float,
     ) -> int:
@@ -6378,7 +6587,7 @@ class Database:
             cursor = await self.conn.execute("SELECT user_id FROM broadcast_optouts")
             opted_out = {int(row[0]) for row in await cursor.fetchall()}
             rows = [
-                (int(campaign_id), user_id, float(now))
+                (int(campaign_id), float(now), user_id)
                 for user_id in candidate_ids
                 if user_id not in opted_out
             ]
@@ -6387,7 +6596,8 @@ class Database:
         if rows:
             await self.conn.executemany(
                 "INSERT OR IGNORE INTO broadcast_recipients"
-                "(campaign_id, user_id, state, updated_at) VALUES (?, ?, 'pending', ?)",
+                "(campaign_id, user_id, state, updated_at) "
+                "SELECT ?, user_id, 'pending', ? FROM known_private_users WHERE user_id = ?",
                 rows,
             )
         await self.conn.execute(
@@ -6412,6 +6622,7 @@ class Database:
         )
         return [int(row[0]) for row in await cursor.fetchall()]
 
+    @_serialized
     async def mark_broadcast_recipient(
         self, campaign_id: int, user_id: int, state: str, *, now: float,
         error_code: str | None = None, telegram_message_id: int | None = None,
@@ -6421,14 +6632,20 @@ class Database:
         await self.conn.execute(
             "UPDATE broadcast_recipients SET state = ?, error_code = ?, "
             "telegram_message_id = ?, updated_at = ? "
-            "WHERE campaign_id = ? AND user_id = ?",
+            "WHERE campaign_id = ? AND user_id = ? AND state = 'pending'",
             (state, error_code, telegram_message_id, float(now),
              int(campaign_id), int(user_id)),
         )
+        await self._refresh_broadcast_counters_unlocked(campaign_id)
         await self.conn.commit()
-        await self.refresh_broadcast_counters(campaign_id)
 
+    @_serialized
     async def refresh_broadcast_counters(self, campaign_id: int) -> dict:
+        counts = await self._refresh_broadcast_counters_unlocked(campaign_id)
+        await self.conn.commit()
+        return counts
+
+    async def _refresh_broadcast_counters_unlocked(self, campaign_id: int) -> dict:
         cursor = await self.conn.execute(
             "SELECT state, COUNT(*) FROM broadcast_recipients WHERE campaign_id = ? "
             "GROUP BY state", (int(campaign_id),),
@@ -6440,7 +6657,6 @@ class Database:
             (counts.get("sent", 0), counts.get("unreachable", 0),
              counts.get("failed", 0), int(campaign_id)),
         )
-        await self.conn.commit()
         return {
             "pending": counts.get("pending", 0),
             "sent": counts.get("sent", 0),
@@ -6461,6 +6677,7 @@ class Database:
             "audience_total": campaign["audience_total"],
         }
 
+    @_serialized
     async def stop_broadcast(self, campaign_id: int, *, now: float) -> int:
         """Останавливает остаток: отправленное не откатывается."""
         cursor = await self.conn.execute(
@@ -6468,11 +6685,13 @@ class Database:
             "WHERE campaign_id = ? AND state = 'pending'",
             (float(now), int(campaign_id)),
         )
+        await self.conn.execute(
+            "UPDATE broadcast_campaigns SET state = 'stopped', finished_at = ? WHERE id = ?",
+            (float(now), int(campaign_id)),
+        )
+        await self._refresh_broadcast_counters_unlocked(campaign_id)
+        await self.conn.execute("DELETE FROM broadcast_leases WHERE campaign_id = ?", (campaign_id,))
         await self.conn.commit()
-        await self.set_broadcast_state(campaign_id, "stopped", now=now)
-        await self.refresh_broadcast_counters(campaign_id)
-        # Остановленная кампания больше не отправляет: аренды не нужны.
-        await self.clear_broadcast_leases(campaign_id)
         return int(cursor.rowcount)
 
     async def resume_broadcast_campaigns(self) -> list[int]:
@@ -6483,6 +6702,7 @@ class Database:
 
     # --- Переписка ----------------------------------------------------------
 
+    @_serialized
     async def record_dialogue_message(
         self, user_id: int, direction: str, body: str | None, *, now: float,
         image_path: str | None = None, telegram_message_id: int | None = None,
@@ -6506,6 +6726,7 @@ class Database:
                  delivery, float(now), request_key, attachment),
             )
         except aiosqlite.IntegrityError:
+            await self.conn.rollback()
             return None
         if direction == "in":
             await self.conn.execute(
@@ -6600,6 +6821,7 @@ class Database:
                 "attachment")
         return [dict(zip(keys, row, strict=True)) for row in await cursor.fetchall()]
 
+    @_serialized
     async def mark_dialogue_read(self, user_id: int, *, now: float) -> None:
         await self.conn.execute(
             "UPDATE dialogue_state SET unread_count = 0, owner_read_at = ? WHERE user_id = ?",
@@ -6612,6 +6834,7 @@ class Database:
             "SELECT COALESCE(SUM(unread_count), 0) FROM dialogue_state")
         return int((await cursor.fetchone())[0])
 
+    @_serialized
     async def delete_dialogue(self, user_id: int) -> list[str]:
         """Удаляет переписку целиком и возвращает пути картинок для удаления файлов."""
         cursor = await self.conn.execute(
@@ -6633,6 +6856,7 @@ class Database:
             "WHERE created_at < ? AND image_path IS NOT NULL", (float(older_than),))
         return [row[0] for row in await cursor.fetchall()]
 
+    @_serialized
     async def purge_dialogue_messages(self, *, older_than: float) -> int:
         """Срок хранения переписки: старое удаляется пачкой, файлы — вызывающим."""
         cursor = await self.conn.execute(
@@ -7039,6 +7263,14 @@ class Database:
 
         from .notification_queue import NotificationQueue
         notification_jobs = await NotificationQueue(self).depth_snapshot(snapshot_at)
+        notification_jobs["unknown_live_sends"] = (await (await self.conn.execute(
+            "SELECT COUNT(*) FROM live_send_attempts WHERE state != 'attached' "
+            "AND state='unknown' AND updated_at<=?", (snapshot_at - 120,),
+        )).fetchone())[0]
+        notification_jobs["pending_financial_events"] = (await (await self.conn.execute(
+            "SELECT COUNT(*) FROM telegram_update_inbox WHERE kind='financial' "
+            "AND status != 'done' AND created_at<=?", (snapshot_at - 600,),
+        )).fetchone())[0]
 
         token_cursor = await self.conn.execute(
             "SELECT COUNT(*) FROM twitch_user_tokens"

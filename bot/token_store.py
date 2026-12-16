@@ -36,7 +36,7 @@ class TokenStore:
         # нельзя снова использовать старую lineage. Держим новую пару в памяти и
         # сначала повторяем persistence; access token до успешного save не выдаётся.
         self._pending_persistence: dict[
-            str, tuple[str, str, str, str, float]
+            str, tuple[tuple[str, str, str, float], str, str, str, float]
         ] = {}
 
     def health_snapshot(self) -> dict[str, int]:
@@ -50,6 +50,41 @@ class TokenStore:
         кого просить переподключить Twitch, но общий health-контракт остаётся
         агрегированным и значения токенов не раскрываются."""
         return sorted(self._terminal_refresh_tokens)[:5]
+
+    async def mark_auth_blocked(
+        self, twitch_login: str, access_token: str | None = None
+    ) -> bool:
+        """Помечает текущий токен как требующий ручной авторизации.
+
+        Если передан access token, метка ставится только когда он всё ещё
+        хранится в базе. Так запоздалое событие Twitch об отзыве старого
+        разрешения не заблокирует уже выполненное пользователем переподключение.
+        """
+        row = await self._db.get_user_token(twitch_login)
+        if row is None or (access_token is not None and row[1] != access_token):
+            return False
+        self._terminal_refresh_tokens[twitch_login] = row[2]
+        return True
+
+    def forget_removed(self, active: set[str]) -> None:
+        for cache in (self._terminal_refresh_tokens, self._pending_persistence):
+            for login in cache.keys() - active:
+                cache.pop(login, None)
+
+    async def auth_blocked(self, twitch_login: str) -> bool:
+        """Активна ли метка для всё ещё хранящегося в базе токена.
+
+        Новая авторизация сохраняет другой refresh token, поэтому после неё
+        метка снимается на ближайшем цикле, без перезапуска процесса.
+        """
+        rejected = self._terminal_refresh_tokens.get(twitch_login)
+        if rejected is None:
+            return False
+        row = await self._db.get_user_token(twitch_login)
+        if row is None or row[2] != rejected:
+            self._terminal_refresh_tokens.pop(twitch_login, None)
+            return False
+        return True
 
     def _is_terminal_token(self, twitch_login: str, refresh_token: str) -> bool:
         rejected = self._terminal_refresh_tokens.get(twitch_login)
@@ -67,25 +102,28 @@ class TokenStore:
         if pending is None:
             return None
         (
-            source_refresh_token,
+            source,
             broadcaster_id,
             access_token,
             refresh_token,
             expires_at,
         ) = pending
         current = await self._db.get_user_token(twitch_login)
-        if current is None or current[2] != source_refresh_token:
+        if current != source:
             # Ручная re-auth или другой процесс уже записал более новую lineage.
             self._pending_persistence.pop(twitch_login, None)
             return None
-        await self._db.save_user_token(
+        saved = await self._db.save_user_token(
             twitch_login,
             broadcaster_id,
             access_token,
             refresh_token,
             expires_at,
+            expected=source,
         )
         self._pending_persistence.pop(twitch_login, None)
+        if saved is False:
+            return None
         self._terminal_refresh_tokens.pop(twitch_login, None)
         return broadcaster_id, access_token
 
@@ -95,6 +133,8 @@ class TokenStore:
         *,
         rejected_access_token: str | None = None,
     ) -> tuple[str, str] | None:
+        if twitch_login in self._pending_persistence:
+            await self._persist_pending_locked(twitch_login)
         row = await self._db.get_user_token(twitch_login)
         if row is None:
             return None
@@ -121,16 +161,17 @@ class TokenStore:
         # rotated refresh token. При ошибке DB исключение выйдет наружу, а caller не
         # начнёт работу с неперсистентной refresh lineage.
         try:
-            await self._db.save_user_token(
+            saved = await self._db.save_user_token(
                 twitch_login,
                 broadcaster_id,
                 new_access_token,
                 new_refresh_token,
                 new_expires_at,
+                expected=row,
             )
         except BaseException:
             self._pending_persistence[twitch_login] = (
-                refresh_token,
+                row,
                 broadcaster_id,
                 new_access_token,
                 new_refresh_token,
@@ -138,6 +179,9 @@ class TokenStore:
             )
             raise
         self._terminal_refresh_tokens.pop(twitch_login, None)
+        if saved is False:
+            current = await self._db.get_user_token(twitch_login)
+            return current[:2] if current and current[3] > time.time() else None
         return broadcaster_id, new_access_token
 
     async def get_valid_token(self, twitch_login: str) -> tuple[str, str] | None:

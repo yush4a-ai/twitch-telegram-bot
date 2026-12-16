@@ -3,6 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import TelegramBadRequest
+
 from bot.database import Database
 from bot.notification_queue import NotificationQueue
 from bot.notification_worker import (
@@ -102,6 +104,15 @@ class QueuedOfflineCleanupTests(unittest.IsolatedAsyncioTestCase):
             "ORDER BY payload_version"
         )
         self.assertEqual(await cursor.fetchall(), [(701,), (702,)])
+
+    async def test_deleted_private_animation_releases_finished_session(self):
+        await self.seed_offline(101, kind="animation")
+        await self.db.mark_stats_sent(101, "alpha")
+        self.bot.edit_message_caption.side_effect = TelegramBadRequest(None, "message to edit not found")
+        await self.poller._cleanup_offline_posts()
+        self.assertEqual(await self.poller.send_queued_job(await self.claim()), NotificationOutcome.SENT)
+        self.assertEqual((await self.db.get_live_state(101, "alpha"))[1:3], (None, None))
+        self.bot.delete_message.assert_not_awaited()
 
     async def test_private_post_is_edited_to_ended_not_deleted(self):
         await self.seed_offline(101)

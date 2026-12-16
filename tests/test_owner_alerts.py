@@ -1,6 +1,9 @@
 """Оповещения владельцу: переходы состояний, тишина без изменений, антиспам."""
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+from aiogram.exceptions import TelegramNetworkError
 
 from bot.owner_alerts import OwnerAlerter, subsystem_states
 
@@ -11,6 +14,7 @@ def snapshot(*, twitch="ok", failed_jobs=0, database_error=False, backup_at=1000
         "twitch": {"state": twitch},
         "queues": {"failed_jobs": failed_jobs},
         "errors": {"database": "ошибка" if database_error else None},
+        "generated_at": 1000.0,
         "backup": {"last_backup_at": backup_at},
     }
     if awaiting_access is not None:
@@ -45,6 +49,22 @@ class StateTests(unittest.TestCase):
         self.assertEqual(states["queue"], "bad")
         self.assertEqual(states["database"], "bad")
         self.assertEqual(states["backup"], "bad")
+
+    def test_auth_issue_is_separate_from_twitch_service(self):
+        data = snapshot(twitch="degraded")
+        data["twitch"].update({
+            "service_state": "ok",
+            "auth_blocked_logins": 1,
+            "auth_blocked_names": ["mimka_mur"],
+        })
+
+        states = subsystem_states(data)
+
+        self.assertEqual(states["twitch"], "ok")
+        self.assertEqual(states["auth"], "bad")
+
+    def test_auth_data_absent_does_not_create_a_false_alarm(self):
+        self.assertNotIn("auth", subsystem_states(snapshot()))
 
 
 class OwnerAlerterTests(unittest.IsolatedAsyncioTestCase):
@@ -90,6 +110,24 @@ class OwnerAlerterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reminded), 1)
         self.assertIn("всё ещё", reminded[0])
 
+    async def test_timeout_reserves_cooldown_for_initial_and_repeated_alerts(self):
+        clock = [10000.0]
+        send = AsyncMock(side_effect=TelegramNetworkError(
+            SimpleNamespace(), "Request timeout error"
+        ))
+        alerter = OwnerAlerter(send, clock=lambda: clock[0], confirmations=1)
+        degraded = snapshot(twitch="degraded")
+
+        self.assertEqual(await alerter.inspect(degraded), [])
+        self.assertEqual(await alerter.repeat_if_still_bad(degraded), [])
+        send.assert_awaited_once()
+
+        clock[0] += 3600
+        self.assertEqual(await alerter.repeat_if_still_bad(degraded), [])
+        clock[0] += 300
+        self.assertEqual(await alerter.repeat_if_still_bad(degraded), [])
+        self.assertEqual(send.await_count, 2)
+
     async def test_recovery_is_reported_once(self):
         await self.alerter.inspect(snapshot(failed_jobs=5))
         self.assertEqual(len(self.sent), 1)
@@ -107,6 +145,29 @@ class OwnerAlerterTests(unittest.IsolatedAsyncioTestCase):
         self.clock[0] += 3600
         reminded = await self.alerter.repeat_if_still_bad(snapshot(twitch="degraded"))
         self.assertEqual(len(reminded), 1)
+
+    async def test_user_auth_alert_is_sent_once_and_names_the_user(self):
+        data = snapshot(twitch="degraded")
+        data["twitch"].update({
+            "service_state": "ok",
+            "auth_blocked_logins": 1,
+            "auth_blocked_names": ["mimka_mur"],
+        })
+
+        delivered = await self.alerter.inspect(data)
+
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("Авторизация Twitch", delivered[0])
+        self.assertIn("mimka_mur", delivered[0])
+        self.assertNotIn("связь", delivered[0])
+        self.clock[0] += 3600
+        self.assertEqual(await self.alerter.repeat_if_still_bad(data), [])
+        self.assertEqual(await self.alerter.inspect(data), [])
+
+        data["twitch"].update({"auth_blocked_logins": 0, "auth_blocked_names": None})
+        recovered = await self.alerter.inspect(data)
+        self.assertEqual(len(recovered), 1)
+        self.assertIn("снова", recovered[0])
 
     async def test_without_a_sender_nothing_happens(self):
         alerter = OwnerAlerter(None)

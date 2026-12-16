@@ -106,11 +106,24 @@ class AdminSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["twitch"]["state"], "ok")
         self.assertEqual(result["preview"]["state"], "ok")
         self.assertEqual(result["preview"]["last_success_age_seconds"], 10.0)
+        self.assertEqual(result["twitch"]["last_success_age_seconds"], 2.0)
         self.assertEqual(result["audience"]["private_users"], 3)
         self.assertEqual(result["live"][0]["login"], "alpha")
         self.assertEqual(result["queues"]["pending_deliveries"], 1)
         self.assertNotIn("db_path", str(result))
         self.assertIsNone(result["resources"]["db_volume_free_bytes"])
+
+    async def test_telegram_failure_does_not_change_twitch_age_or_health(self):
+        self.poller.health_snapshot.return_value.update(
+            last_twitch_success_age_seconds=4.0, unobserved_logins=0,
+            last_cycle_error="RuntimeError", last_telegram_error="TelegramServerError",
+            last_telegram_error_age_seconds=5.0,
+        )
+        result = await self.build().collect()
+        self.assertEqual(result["twitch"]["state"], "ok")
+        self.assertEqual(result["twitch"]["last_success_age_seconds"], 4.0)
+        self.assertEqual(result["telegram"]["last_error"], "TelegramServerError")
+        self.assertEqual(result["telegram"]["last_error_age_seconds"], 5.0)
 
     async def test_degraded_twitch_names_channels_and_logins(self):
         self.eventsub.health_snapshot.return_value.update(
@@ -121,10 +134,24 @@ class AdminSnapshotTests(unittest.IsolatedAsyncioTestCase):
         result = await self.build().collect()
 
         self.assertEqual(result["twitch"]["state"], "degraded")
+        self.assertEqual(result["twitch"]["service_state"], "degraded")
         self.assertEqual(result["twitch"]["auth_blocked_names"], ["dobriy_yura"])
         detail = next(item["detail"] for item in result["attention"] if item["kind"] == "eventsub")
         self.assertIn("Подписано 5 из 6 каналов", detail)
         self.assertIn("dobriy_yura", detail)
+
+    async def test_user_auth_issue_is_separate_from_twitch_service_health(self):
+        """Один отозванный токен пользователя не делает Twitch-опрос сбойным."""
+        self.tokens.health_snapshot.return_value = {"auth_blocked_logins": 1}
+        self.tokens.blocked_logins = Mock(return_value=["mimka_mur"])
+
+        result = await self.build().collect()
+
+        self.assertEqual(result["twitch"]["state"], "degraded")
+        self.assertEqual(result["twitch"]["service_state"], "ok")
+        self.assertEqual(result["twitch"]["auth_blocked_names"], ["mimka_mur"])
+        item = next(item for item in result["attention"] if item["kind"] == "twitch_auth")
+        self.assertIn("mimka_mur", item["detail"])
 
     async def test_degraded_and_disabled_states(self):
         self.poller.health_snapshot.return_value["last_successful_cycle_age_seconds"] = 300.0

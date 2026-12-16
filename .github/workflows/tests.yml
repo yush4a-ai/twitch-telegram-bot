@@ -19,6 +19,26 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check migration reference and prepare preview tools
+        run: |
+          git cat-file -e dc9239eb0b82fb80d1788fc657205740cebc49e9^{commit}
+          image=$(jq -er '.. | objects | select(.src? == "/ffmpeg") | .image' railpack.json)
+          [[ "$image" == mwader/static-ffmpeg:*@sha256:* ]]
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/preview"
+          for binary in ffmpeg ffprobe; do
+            docker cp "$container:/$binary" "$RUNNER_TEMP/preview/$binary"
+            "$RUNNER_TEMP/preview/$binary" -version
+          done
+          echo "$RUNNER_TEMP/preview" >> "$GITHUB_PATH"
 
       - uses: actions/setup-python@v5
         with:

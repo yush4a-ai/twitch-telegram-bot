@@ -32,6 +32,7 @@ from aiogram.utils.token import TokenValidationError
 
 from bot.chat_listener import ChatListener
 from bot.follow_listener import FollowEventListener
+from bot.twitch_reauth import TwitchReauthNotifier
 from bot.config import (
     ConfigError,
     PreviewCaptureConfig,
@@ -860,7 +861,8 @@ async def main() -> None:
             )
             chat_listener = ChatListener(session)
             follow_listener = FollowEventListener(
-                db, token_store, config.twitch_client_id, session
+                db, token_store, config.twitch_client_id, session,
+                auth_notifier=TwitchReauthNotifier(bot, db),
             )
             billing_test_enabled = (
                 getattr(config, "pinned_staging", False)
@@ -927,6 +929,7 @@ async def main() -> None:
             preview_capture_service = None
             poller_task: asyncio.Task | None = None
             polling_task: asyncio.Task | None = None
+            billing_task: asyncio.Task | None = None
             backup_task: asyncio.Task | None = None
             owner_alert_task: asyncio.Task | None = None
             retention_task: asyncio.Task | None = None
@@ -1025,13 +1028,14 @@ async def main() -> None:
                 # всех данных с момента последней ручной копии. Копия делается
                 # средствами SQLite и не отправляет ничего пользователям.
                 backup_dir = Path(config.db_path).parent / "backups"
+                backup_attempt = {}
+                backup_interval = getattr(config, "backup_interval_seconds", 24 * 60 * 60)
                 backup_task = asyncio.create_task(
                     run_backup_loop(
                         config.db_path,
                         backup_dir,
-                        interval_seconds=getattr(
-                            config, "backup_interval_seconds", 24 * 60 * 60
-                        ),
+                        interval_seconds=backup_interval,
+                        status=backup_attempt,
                         retention=getattr(config, "backup_retention", 5),
                     )
                 )
@@ -1057,6 +1061,8 @@ async def main() -> None:
                     admin_directory = AdminDirectory(
                         db,
                         backup_dir=backup_dir,
+                        interval_seconds=backup_interval,
+                        backup_attempt=backup_attempt,
                         retention=getattr(config, "backup_retention", 5),
                     )
                     admin_snapshot = AdminSnapshot(
@@ -1172,6 +1178,7 @@ async def main() -> None:
                     poller.stop()
                 await _cancel_task(polling_task, "Telegram polling")
                 await _cancel_task(poller_task, "StreamPoller")
+                await _cancel_task(billing_task, "Billing reconcile")
                 await _cancel_task(backup_task, "DB backup")
                 if notification_worker is not None:
                     await _safe_cleanup("Notification worker", notification_worker.stop())

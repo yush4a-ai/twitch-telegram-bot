@@ -80,7 +80,12 @@ def _grant_row(row) -> dict:
 class AdminDirectory:
     """Read-only срезы прав, доставок, лимитов и резервных копий."""
 
-    def __init__(self, db, *, backup_dir: Path | str, retention: int = 5) -> None:
+    def __init__(
+        self, db, *, backup_dir: Path | str, retention: int = 5,
+        interval_seconds: int = 86400, backup_attempt: dict | None = None,
+    ) -> None:
+        self._interval_seconds = interval_seconds
+        self._backup_attempt = backup_attempt
         self._db = db
         self._backup_dir = Path(backup_dir)
         self._retention = retention
@@ -147,6 +152,8 @@ class AdminDirectory:
             "last_backup_at": newest.stat().st_mtime if newest is not None else None,
             "last_backup_name": newest.name if newest is not None else None,
             "copies": copies,
+            "interval_seconds": self._interval_seconds,
+            **(self._backup_attempt or {}),
             "retention": self._retention,
             # Восстановление из копии нигде не фиксируется, поэтому честное False.
             "restore_verified": False,
@@ -155,8 +162,14 @@ class AdminDirectory:
     async def deliveries_24h(self, now: float) -> dict:
         since = now - DELIVERY_WINDOW_SECONDS
         cursor = await self._db.conn.execute(
-            "SELECT COUNT(*) FROM notification_jobs WHERE status='done' AND updated_at >= ?",
-            (since,),
+            "SELECT (SELECT COUNT(*) FROM live_send_attempts WHERE updated_at>=? "
+            "AND message_id IS NOT NULL) + COUNT(*) FROM notification_jobs j "
+            "WHERE j.status='done' AND j.updated_at>=? AND j.kind IN "
+            "('go_live','viewer_category_change','viewer_reminder') "
+            "AND j.last_error_class IS NOT 'Suppressed' AND (j.kind!='go_live' OR NOT EXISTS ("
+            "SELECT 1 FROM live_send_attempts a WHERE a.chat_id=j.chat_id "
+            "AND a.twitch_login=j.twitch_login AND a.logical_stream_id=j.logical_stream_id))",
+            (since, since),
         )
         notifications = int((await cursor.fetchone())[0])
         cursor = await self._db.conn.execute(

@@ -211,6 +211,37 @@ class MiniAppViewerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await response.json())["subscriptions"][0]["display_name"], "Чужой стример")
         self.twitch.get_display_names.assert_awaited_with(["gamma"])
 
+    async def test_live_media_status_is_batched(self):
+        for chat_count in (10, 50, 200):
+            for i in range(chat_count):
+                login = f"live{i:03}"
+                await self.db.add_channel(101, login)
+                await self.db.set_live_state(101, login, True, "s1", 500 + i, "Live")
+            statements = []
+            await self.db.conn.set_trace_callback(statements.append)
+            try:
+                async with self.request("state") as response:
+                    rows = (await response.json())["subscriptions"]
+            finally:
+                await self.db.conn.set_trace_callback(None)
+            self.assertEqual(len(rows), chat_count)
+            self.assertTrue(all(row["video_delivery_status"] == "photo" for row in rows))
+            media_queries = [q for q in statements if "last_message_kind" in q.lower()]
+            self.assertEqual(len(media_queries), 1)
+
+    async def test_name_cache_retains_last_good_name_on_network_error(self):
+        from bot.mini_app_viewer import _PublicNames
+        fake = SimpleNamespace(get_display_names=AsyncMock(side_effect=[
+            {"alpha": "ALPHA"}, TimeoutError(), {"alpha": "Alpha"},
+        ]))
+        now = 0
+        cache = _PublicNames(fake, clock=lambda: now)
+        await cache.get(["alpha"])
+        now = 301
+        self.assertEqual(await cache.get(["alpha"]), {"alpha": "ALPHA"})
+        now += 60
+        self.assertEqual(await cache.get(["alpha"]), {"alpha": "Alpha"})
+
     async def test_name_cache_ttl_bound_concurrent_lookup_and_timeout(self):
         from bot.mini_app_viewer import _PublicNames
         clock = [10.0]

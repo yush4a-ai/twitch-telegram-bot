@@ -53,6 +53,7 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramNetworkError,
     TelegramRetryAfter,
+    TelegramServerError,
 )
 from aiogram.utils.token import TokenValidationError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -3524,6 +3525,92 @@ class PersistentReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await reopened.close()
 
+    async def test_html_with_unknown_outcome_is_not_repeated_after_5xx_or_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.db")
+            db = Database(path)
+            await db.connect()
+            try:
+                await self._seed_session(db)
+                poller, bot = self._poller(db)
+                bot.send_document.side_effect = TelegramServerError(
+                    SimpleNamespace(), "Bad Gateway"
+                )
+                await self._run_pending(poller)
+                await self._run_pending(poller)
+                bot.send_message.assert_awaited_once()
+                bot.send_document.assert_awaited_once()
+            finally:
+                await db.close()
+
+            reopened = Database(path)
+            await reopened.connect()
+            try:
+                retry_poller, retry_bot = self._poller(reopened)
+                await self._run_pending(retry_poller)
+                retry_bot.send_message.assert_not_awaited()
+                retry_bot.send_document.assert_not_awaited()
+                delivery = await reopened.get_report_delivery_for_stream(
+                    1, "channel", "stream-1"
+                )
+                self.assertTrue(delivery.text_sent)
+                self.assertFalse(delivery.html_sent)
+                self.assertTrue(delivery.terminal_failed)
+                self.assertEqual(delivery.terminal_reason, "html_outcome_unknown")
+                self.assertEqual(await reopened.pending_stats(), [])
+            finally:
+                await reopened.close()
+
+    async def test_cancelled_html_send_is_not_repeated_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "test.db")
+            db = Database(path)
+            await db.connect()
+            try:
+                await self._seed_session(db)
+                poller, bot = self._poller(db)
+                bot.send_document.side_effect = asyncio.CancelledError
+                with self.assertRaises(asyncio.CancelledError):
+                    await self._run_pending(poller)
+                bot.send_document.assert_awaited_once()
+            finally:
+                await db.close()
+
+            reopened = Database(path)
+            await reopened.connect()
+            try:
+                retry_poller, retry_bot = self._poller(reopened)
+                await self._run_pending(retry_poller)
+                retry_bot.send_message.assert_not_awaited()
+                retry_bot.send_document.assert_not_awaited()
+                self.assertEqual(await reopened.pending_stats(), [])
+            finally:
+                await reopened.close()
+
+    async def test_two_attempts_with_same_pending_row_send_html_once(self) -> None:
+        db = Database(":memory:")
+        await db.connect()
+        self.addAsyncCleanup(db.close)
+        await self._seed_session(db)
+        delivery = await db.create_report_delivery(
+            1, "channel", "stream-1", 1, "full", "text", "<p>report</p>", 1.0
+        )
+        await db.mark_report_text_sent(delivery, 2.0)
+        pending = await db.get_report_delivery_for_stream(1, "channel", "stream-1")
+        first_poller, first_bot = self._poller(db)
+        second_poller, second_bot = self._poller(db)
+
+        await asyncio.gather(
+            first_poller._deliver_persisted_report(pending),
+            second_poller._deliver_persisted_report(pending),
+        )
+
+        self.assertEqual(
+            first_bot.send_document.await_count + second_bot.send_document.await_count, 1
+        )
+        saved = await db.get_report_delivery_for_stream(1, "channel", "stream-1")
+        self.assertTrue(saved.complete)
+
     async def test_complete_delivery_after_restart_sends_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "test.db")
@@ -4122,7 +4209,7 @@ class PersistentReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
-    async def test_network_is_temporary_and_forbidden_is_terminal(self) -> None:
+    async def test_connection_failure_before_send_retries_and_forbidden_is_terminal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             db = Database(os.path.join(directory, "test.db"))
             await db.connect()
@@ -4133,9 +4220,11 @@ class PersistentReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     1, "channel", "stream-1", 1, "brief", "text", None, 1.0
                 )
                 poller, bot = self._poller(db)
-                bot.send_message.side_effect = TelegramNetworkError(
-                    SimpleNamespace(), "offline"
+                connection_error = TelegramNetworkError(SimpleNamespace(), "offline")
+                connection_error.__cause__ = aiohttp.ClientConnectorError(
+                    None, ConnectionRefusedError("connection was never opened")
                 )
+                bot.send_message.side_effect = connection_error
 
                 self.assertFalse(
                     await poller._deliver_persisted_report(delivery)
@@ -4162,6 +4251,27 @@ class PersistentReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 )
             finally:
                 await db.close()
+
+    async def test_report_text_timeout_stops_automatic_delivery(self) -> None:
+        db = Database(":memory:")
+        await db.connect()
+        self.addAsyncCleanup(db.close)
+        await self._seed_session(db)
+        poller, bot = self._poller(db)
+        bot.send_message.side_effect = TelegramNetworkError(
+            SimpleNamespace(), "Request timeout error"
+        )
+
+        await self._run_pending(poller)
+        await self._run_pending(poller)
+
+        bot.send_message.assert_awaited_once()
+        bot.send_document.assert_not_awaited()
+        delivery = await db.get_report_delivery_for_stream(1, "channel", "stream-1")
+        self.assertFalse(delivery.text_sent)
+        self.assertTrue(delivery.terminal_failed)
+        self.assertEqual(delivery.terminal_reason, "text_outcome_unknown")
+        self.assertEqual(await db.pending_stats(), [])
 
     async def test_existing_group_delivery_row_cannot_bypass_guard(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

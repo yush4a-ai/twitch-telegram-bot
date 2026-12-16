@@ -33,7 +33,19 @@ export function createApi(initData, {onAuthExpired=null, timeoutMs=10000}={}) {
       });
       let result;
       try { result = await response.json(); }
-      catch { result = { error: 'invalid_response' }; }
+      catch (cause) {
+        if (controller.signal.aborted || cause?.name === 'AbortError') throw controller.signal.reason || cause;
+        if (response.ok) throw new ApiError(response.status, 'invalid_response');
+        result = { error: 'invalid_response' };
+      }
+      if (!result || typeof result !== 'object') {
+        if (response.ok) throw new ApiError(response.status, 'invalid_response');
+        result = {};
+      }
+      if (response.ok && path === '/app/api/viewer/state' &&
+          (!Array.isArray(result.subscriptions) || result.subscriptions.some(
+            row => !row || typeof row.login !== 'string' || !row.login.trim()
+          ))) throw new ApiError(response.status, 'invalid_response');
       // Подпись Telegram живёт 10 минут: и «нет подписи» (401), и «подпись не
       // прошла проверку» (403 с error=unauthorized) означают одно — приложению
       // нужно перезагрузиться за свежей подписью. Иначе человек после долгой

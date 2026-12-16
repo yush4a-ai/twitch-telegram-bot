@@ -15,11 +15,10 @@ import time
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from bot.database import PreviewDestinationState
-from bot.live_post import LivePostContent, LivePostMediaResult, LivePostMediaStatus, LocalAnimation, TelegramAnimation
-from bot.preview_runtime import PreviewManager, PreviewObservation
-from bot.telegram_send_budget import TelegramSendBudget
+if TYPE_CHECKING:
+    from bot.database import PreviewDestinationState
 
 
 PROFILES = {"1x1000": (1, 1000, 1000, 1), "100x10": (100, 10, 1000, 1), "1000x5": (5000, 1, 1000, 5)}
@@ -186,6 +185,8 @@ class _TempDestinations:
         self.queries = 0
 
     def _state(self, chat_id: int, login: str, enabled: bool) -> PreviewDestinationState:
+        from bot.database import PreviewDestinationState
+
         return PreviewDestinationState(
             chat_id, login, True, enabled, True, "live-1", chat_id + 700000,
             "photo", False, None,
@@ -333,6 +334,8 @@ class _FakeSession:
                 if len(streams) != 1 or streams[0] != {"codec_name": "h264", "codec_type": "video"}:
                     raise RuntimeError("artifact is not silent H.264")
                 provider.codec_verified += 1
+            from bot.live_post import LocalAnimation
+
             return LocalAnimation(path, 24)
         finally:
             provider.encoding -= 1
@@ -354,6 +357,8 @@ class _FakeTelegram:
         self.photos = 0
 
     async def apply_animation(self, *, target, animation, **_kwargs):
+        from bot.live_post import LivePostMediaResult, LivePostMediaStatus, LocalAnimation, TelegramAnimation
+
         self.edits += 1
         if isinstance(animation, LocalAnimation):
             self.local_uploads += 1
@@ -381,6 +386,11 @@ async def run_profile(
 ) -> dict[str, object]:
     if profile not in PROFILES or encoder not in {"h264", "synthetic"}:
         raise ValueError("unapproved load profile or encoder")
+    # Reject invalid CLI input before loading the bot and media dependencies.
+    from bot.live_post import LivePostContent
+    from bot.preview_runtime import PreviewManager, PreviewObservation
+    from bot.telegram_send_budget import TelegramSendBudget
+
     streams, recipients_per_stream, viewers, selections = PROFILES[profile]
     started = time.monotonic()
     cpu_started = time.process_time()

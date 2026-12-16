@@ -140,6 +140,8 @@ class DigestMessageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = Database(":memory:")
         await self.db.connect()
+        await self.db.add_channel(101, "alpha")
+        await self.db.set_live_state(101, "alpha", True, "s1", title="A")
         self.poller = StreamPoller(
             SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1))),
             self.db,

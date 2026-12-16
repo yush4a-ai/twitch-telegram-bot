@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 from bot.database import Database
 from bot.notification_queue import NotificationQueue
@@ -43,6 +43,17 @@ class QueuedLiveUpdateTests(unittest.IsolatedAsyncioTestCase):
         jobs = await self.queue.claim_due(now, limit=1, lease_seconds=60.0)
         self.assertEqual(len(jobs), 1)
         return jobs[0]
+
+    async def test_missing_live_post_replacement_is_attached_before_ack(self):
+        await self.poll()
+        self.bot.edit_message_text.side_effect = TelegramBadRequest(None, "message to edit not found")
+        self.bot.delete_message = AsyncMock(side_effect=TelegramBadRequest(None, "message to delete not found"))
+        self.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=702))
+        job = await self.claim()
+        self.assertEqual(await self.poller.send_queued_job(job), NotificationOutcome.SENT)
+        self.assertEqual((await self.db.get_live_post_state(101, "alpha")).message_id, 702)
+        self.assertEqual(await self.poller.send_queued_job(job), NotificationOutcome.STALE)
+        self.bot.send_message.assert_awaited_once()
 
     async def test_poll_queues_update_without_editing_and_worker_uses_latest_sample(self):
         await self.poll()

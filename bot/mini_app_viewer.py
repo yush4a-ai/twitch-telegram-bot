@@ -102,7 +102,7 @@ class _PublicNames:
             async with asyncio.timeout(_NAMES_TIMEOUT):
                 async with self.lock:
                     now = self.clock()
-                    missing = [login for login in requested if login not in self.entries or now - self.entries[login][0] >= 300]
+                    missing = [login for login in requested if login not in self.entries or now >= self.entries[login][0]]
                     profiles = getattr(self.twitch, "get_public_profiles", None)
                     method = profiles if callable(profiles) else getattr(self.twitch, "get_display_names", None)
                     found = await method(missing) if missing and callable(method) else {}
@@ -113,15 +113,18 @@ class _PublicNames:
                         name = entry.get('display_name') if isinstance(entry, dict) else entry
                         avatar = _avatar_url(entry.get('profile_image_url')) if isinstance(entry, dict) else None
                         name = name.strip() if isinstance(name, str) and 0 < len(name) <= 256 else login
-                        self.entries[login] = (self.clock(), name or login, avatar)
+                        if login in found:
+                            self.entries[login] = (self.clock() + 300, name or login, avatar)
         except Exception:
             logger.warning("Mini App public names temporarily unavailable")
         now = self.clock()
         result = {}
         for login in requested:
             entry = self.entries.get(login)
-            if entry is None or now - entry[0] >= 300:
-                entry = self.entries[login] = (now, login, None)
+            if entry is None or now >= entry[0]:
+                # Retry missing metadata sooner without dropping a known profile.
+                previous = entry[1:] if entry is not None else (login, None)
+                entry = self.entries[login] = (now + 30, *previous)
             self.entries.move_to_end(login)
             result[login] = entry[1]
         while len(self.entries) > 2000:
@@ -130,7 +133,7 @@ class _PublicNames:
 
     def avatar(self, login):
         entry=self.entries.get(login)
-        return entry[2] if entry and self.clock()-entry[0]<300 else None
+        return entry[2] if entry and self.clock() < entry[0] else None
 
 
 def normalize_twitch_login(value: object) -> str | None:
@@ -193,15 +196,14 @@ def install_mini_app_viewer_routes(
             "version": saved.version, "status": saved.status,
         }
 
-    async def video_delivery_status(
-        user_id: int, login: str, *, is_live: bool, effective: bool,
+    def video_delivery_status(
+        login: str, kind: str, pending: bool, *, is_live: bool, effective: bool,
     ) -> str:
         if not is_live:
             return "offline"
-        post = await db.get_live_post_state(user_id, login)
-        if post is not None and post.media_transition_pending:
+        if pending:
             return "unknown"
-        if post is not None and post.message_kind == "animation":
+        if kind == "animation":
             return "video" if effective else "returning_photo"
         if not effective:
             return "photo"
@@ -221,7 +223,7 @@ def install_mini_app_viewer_routes(
         user_id, _values, error = await read(request)
         if error is not None:
             return error
-        rows = await db.list_personal_channel_status(user_id)
+        rows = await db.list_personal_channels_with_media(user_id)
         display_names = await public_names.get([row[0] for row in rows])
         now = time.time()
         flags = await capabilities.for_user(user_id, now=now)
@@ -251,8 +253,8 @@ def install_mini_app_viewer_routes(
                 "paused_by_plan": paused_by_plan,
                 "video_selected": login in video.selected_logins,
                 "video_effective": login in video.selected_logins and video.selected_ids[video.selected_logins.index(login)] in video.effective_ids,
-                "video_delivery_status": await video_delivery_status(
-                    user_id, login, is_live=is_live,
+                "video_delivery_status": video_delivery_status(
+                    login, kind, pending, is_live=is_live,
                     effective=(login in video.selected_logins and video.selected_ids[video.selected_logins.index(login)] in video.effective_ids),
                 ),
                 "reminder": reminder_payload(own_reminders.get(login)),
@@ -281,7 +283,7 @@ def install_mini_app_viewer_routes(
                     "version": category_preferences[login].version,
                 },
             }
-            for login, notify_enabled, is_live, observed_at, paused_by_plan in rows
+            for login, notify_enabled, is_live, observed_at, paused_by_plan, kind, pending in rows
         ]
         return web.json_response({
             "subscriptions": subscriptions,

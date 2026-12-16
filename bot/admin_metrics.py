@@ -134,6 +134,15 @@ def _attention(queues: dict | None, errors: dict, preview_state: str | None,
             "detail": "Число активных сегодня и новых за неделю не собраны.",
         })
     if queues:
+        for key, title, detail in (
+            ("unknown_live_sends", "Нет подтверждения от Telegram",
+             "Проверьте доставку перед повторной отправкой."),
+            ("pending_financial_events", "Платежи ждут обработки",
+             "Проверьте журнал обработки платежей и состояние базы."),
+        ):
+            if queues.get(key):
+                items.append({"kind": key, "severity": "danger",
+                              "title": f"{title} ({queues[key]})", "detail": detail})
         failed = queues.get("failed_jobs")
         if failed:
             items.append({
@@ -163,6 +172,17 @@ def _attention(queues: dict | None, errors: dict, preview_state: str | None,
             "severity": "warn",
             "title": "Видеопревью не собирается",
             "detail": detail,
+        })
+    if blocked_logins:
+        items.append({
+            "kind": "twitch_auth",
+            "severity": "warn",
+            "title": "Twitch: нужна повторная авторизация",
+            "detail": (
+                "Подключение больше не действует у: "
+                + ", ".join(blocked_logins)
+                + ". Пользователю нужно заново подключить Twitch."
+            ),
         })
     for subsystem, label in (("poller", "Опрос Twitch"), ("eventsub", "EventSub")):
         if errors.get(subsystem):
@@ -300,20 +320,29 @@ class AdminSnapshot:
         except Exception:
             polling = None
 
-        success_age = poller.get("last_successful_cycle_age_seconds")
+        twitch_age = poller.get("last_twitch_success_age_seconds", poller.get("last_successful_cycle_age_seconds"))
+        twitch_failed = poller.get("unobserved_logins", poller.get("last_cycle_error"))
         stale_after = poller.get("stale_after_seconds")
-        if not poller or success_age is None or stale_after is None or tokens is None:
+        if not poller or twitch_age is None or stale_after is None or tokens is None:
+            twitch_service_state = "unknown"
             twitch_state = "unknown"
-        elif (
-            not poller.get("running") or poller.get("stopping")
-            or success_age > stale_after or poller.get("last_cycle_error")
-            or not eventsub.get("running")
-            or (eventsub.get("ready_logins") or 0) < (eventsub.get("configured_logins") or 0)
-            or (tokens.get("auth_blocked_logins") or 0) > 0
-        ):
-            twitch_state = "degraded"
         else:
-            twitch_state = "ok"
+            service_bad = (
+                not poller.get("running") or poller.get("stopping")
+                or twitch_age > stale_after or twitch_failed
+                or not eventsub.get("running")
+                or (eventsub.get("ready_logins") or 0) < (eventsub.get("configured_logins") or 0)
+            )
+            twitch_service_state = "degraded" if service_bad else "ok"
+            # Отозванный токен одного пользователя — его персональная проблема,
+            # а не сбой опроса Twitch. Панель показывает её в общем состоянии и
+            # в «Требует внимания», но владельцу уходит отдельное разовое
+            # оповещение «Авторизация Twitch», без часовых повторов.
+            twitch_state = (
+                "degraded"
+                if service_bad or (tokens.get("auth_blocked_logins") or 0) > 0
+                else "ok"
+            )
 
         if preview is None:
             preview_state = "unknown"
@@ -431,11 +460,17 @@ class AdminSnapshot:
             "telegram": {
                 "state": "unknown" if polling is None else ("ok" if polling else "degraded"),
                 "polling_running": polling,
+                "last_error": _error_class(poller.get("last_telegram_error")),
+                "last_error_age_seconds": poller.get("last_telegram_error_age_seconds"),
                 "delivery_verified": "unknown",
             },
             "twitch": {
                 "state": twitch_state,
-                "last_success_age_seconds": success_age,
+                # Состояние именно опроса Twitch и EventSub, без персональных
+                # проблем авторизации отдельных пользователей.
+                "service_state": twitch_service_state,
+                "last_success_age_seconds": twitch_age,
+                "unobserved_logins": poller.get("unobserved_logins"),
                 "last_cycle_duration_seconds": poller.get("last_cycle_duration_seconds"),
                 "eventsub_running": eventsub.get("running"),
                 "eventsub_ready": eventsub.get("ready_logins"),

@@ -302,8 +302,8 @@ class NotificationQueue:
                 return cursor.rowcount == 1
             cursor = await conn.execute(
                 "UPDATE notification_jobs SET status = 'done', lease_until = NULL, "
-                "updated_at = ? WHERE id = ? AND status = 'leased' AND attempt_count = ?",
-                (now, job_id, attempt_count),
+                "updated_at = ?, last_error_class = ? WHERE id = ? AND status = 'leased' AND attempt_count = ?",
+                (now, "Suppressed" if delivery_outcome == "stale" else None, job_id, attempt_count),
             )
             if cursor.rowcount == 1 and delivery_outcome in {"sent", "stale"}:
                 outcome = "sent" if delivery_outcome == "sent" else "suppressed"
@@ -391,8 +391,9 @@ class NotificationQueue:
     async def depth_snapshot(self, now: float) -> dict[str, int | float | None]:
         self._check_time(now)
         cursor = await self._db.conn.execute(
-            "SELECT status, COUNT(*) FROM notification_jobs "
-            "WHERE status IN ('pending', 'leased', 'failed') GROUP BY status"
+            "SELECT CASE WHEN status='failed' AND last_error_class='Superseded' "
+            "THEN 'superseded' ELSE status END, COUNT(*) FROM notification_jobs "
+            "WHERE status IN ('pending', 'leased', 'failed') GROUP BY 1"
         )
         counts = {status: count for status, count in await cursor.fetchall()}
         cursor = await self._db.conn.execute(
@@ -418,6 +419,7 @@ class NotificationQueue:
             "pending_jobs": int(pending),
             "leased_jobs": int(counts.get("leased", 0)),
             "failed_jobs": int(counts.get("failed", 0)),
+            "superseded_jobs": int(counts.get("superseded", 0)),
             "due_jobs": int(due_pending + due_expired_lease),
             "oldest_due_age_seconds": (
                 max(0.0, now - oldest_eligible_due)

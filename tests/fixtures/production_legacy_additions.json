@@ -280,6 +280,15 @@
       "queued_at",
       "sent_at"
     ],
+    "live_send_attempts": [
+      "id",
+      "chat_id",
+      "twitch_login",
+      "logical_stream_id",
+      "state",
+      "message_id",
+      "updated_at"
+    ],
     "notification_jobs": [
       "id",
       "kind",

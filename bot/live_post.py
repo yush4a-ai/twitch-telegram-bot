@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import math
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +16,7 @@ from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
+    TelegramServerError,
     TelegramRetryAfter,
 )
 from aiogram.types import FSInputFile, InlineKeyboardMarkup, InputMediaAnimation, InputMediaPhoto
@@ -100,6 +102,7 @@ class _EditOutcome(Enum):
     APPLIED = "applied"
     RETRY_LATER = "retry_later"
     MISSING = "missing"
+    TEXT_MISMATCH = "text_mismatch"
     KIND_MISMATCH = "kind_mismatch"
     REJECTED = "rejected"
 
@@ -159,6 +162,10 @@ class LivePostUpdater:
         self._db = db
         self._lock_registry: dict[tuple[int, int], _LockEntry] = {}
         self._lock_registry_guard = asyncio.Lock()
+        self.last_telegram_error: tuple[float, str] | None = None
+
+    def record_telegram_error(self, error: BaseException) -> None:
+        self.last_telegram_error = (time.time(), type(error).__name__)
 
     @property
     def active_lock_count(self) -> int:
@@ -231,7 +238,7 @@ class LivePostUpdater:
                     mask_chat_id(target.chat_id),
                 )
                 return LivePostUpdateResult.KEEP_EXISTING
-            return self._update_result(outcome)
+            return self._update_result(outcome, require_live=require_live)
 
     async def apply_photo(
         self,
@@ -280,7 +287,8 @@ class LivePostUpdater:
                 return LivePostMediaResult(
                     LivePostMediaStatus.RETRY_LATER, retry_after=float(error.retry_after),
                 )
-            except TelegramNetworkError:
+            except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+                self.record_telegram_error(error)
                 return LivePostMediaResult(LivePostMediaStatus.RETRY_LATER)
             except TelegramBadRequest as error:
                 if not _is_not_modified(error):
@@ -461,7 +469,8 @@ class LivePostUpdater:
                 return LivePostMediaResult(
                     LivePostMediaStatus.RETRY_LATER, retry_after=float(error.retry_after),
                 )
-            except TelegramNetworkError:
+            except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+                self.record_telegram_error(error)
                 return LivePostMediaResult(LivePostMediaStatus.RETRY_LATER)
             except TelegramBadRequest as error:
                 if _is_not_modified(error):
@@ -583,7 +592,8 @@ class LivePostUpdater:
                     chat_id=target.chat_id, message_id=target.message_id,
                     media=media, reply_markup=content.reply_markup,
                 )
-            except TelegramNetworkError:
+            except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+                self.record_telegram_error(error)
                 # Telegram may have applied the edit. Keep the pending marker for retry.
                 return LivePostMediaResult(LivePostMediaStatus.RETRY_LATER)
             except TelegramRetryAfter as error:
@@ -688,7 +698,8 @@ class LivePostUpdater:
                 error.retry_after,
             )
             return _EditOutcome.RETRY_LATER
-        except TelegramNetworkError as error:
+        except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+            self.record_telegram_error(error)
             logger.warning(
                 "Сеть недоступна при обновлении поста в %s: %s",
                 mask_chat_id(target.chat_id),
@@ -698,8 +709,10 @@ class LivePostUpdater:
         except TelegramBadRequest as error:
             if _is_not_modified(error):
                 return _EditOutcome.APPLIED
-            if _is_missing(error) or _is_text_kind_mismatch(error):
+            if _is_missing(error):
                 return _EditOutcome.MISSING
+            if _is_text_kind_mismatch(error):
+                return _EditOutcome.TEXT_MISMATCH
             logger.warning(
                 "Не удалось отредактировать сообщение %s в %s: %s",
                 target.message_id,
@@ -733,7 +746,8 @@ class LivePostUpdater:
             if propagate_retry_after:
                 raise
             return _EditOutcome.RETRY_LATER
-        except TelegramNetworkError:
+        except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+            self.record_telegram_error(error)
             return _EditOutcome.RETRY_LATER
         except TelegramBadRequest as error:
             if _is_not_modified(error):
@@ -803,7 +817,7 @@ class LivePostUpdater:
                 else LivePostUpdateResult.STALE_TARGET
             )
         if caption_outcome is not _EditOutcome.KIND_MISMATCH:
-            return self._update_result(caption_outcome)
+            return self._update_result(caption_outcome, require_live=require_live)
 
         text_outcome = await self._edit_text(
             target, content, propagate_retry_after=propagate_retry_after
@@ -822,7 +836,7 @@ class LivePostUpdater:
                 if updated
                 else LivePostUpdateResult.STALE_TARGET
             )
-        return self._update_result(text_outcome)
+        return self._update_result(text_outcome, require_live=require_live)
 
     async def _clear_pending(self, target: LivePostTarget) -> bool:
         return await self._require_db().clear_video_transition(
@@ -833,11 +847,18 @@ class LivePostUpdater:
         )
 
     @staticmethod
-    def _update_result(outcome: _EditOutcome) -> LivePostUpdateResult:
+    def _update_result(
+        outcome: _EditOutcome, *, require_live: bool | None = None,
+    ) -> LivePostUpdateResult:
+        # An absent offline post is already retired. The caller still verifies
+        # the offline session and message ID before releasing its pointer.
+        if require_live is False and outcome is _EditOutcome.MISSING:
+            return LivePostUpdateResult.UPDATED
         return {
             _EditOutcome.APPLIED: LivePostUpdateResult.UPDATED,
             _EditOutcome.RETRY_LATER: LivePostUpdateResult.RETRY_LATER,
             _EditOutcome.MISSING: LivePostUpdateResult.REPLACE_REQUIRED,
+            _EditOutcome.TEXT_MISMATCH: LivePostUpdateResult.REPLACE_REQUIRED,
             _EditOutcome.KIND_MISMATCH: LivePostUpdateResult.KEEP_EXISTING,
             _EditOutcome.REJECTED: LivePostUpdateResult.KEEP_EXISTING,
         }[outcome]

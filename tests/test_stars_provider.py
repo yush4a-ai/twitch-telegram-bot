@@ -178,6 +178,8 @@ class StarsContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_result.state, "pending")
         self.assertEqual(app_result.hosted_url, sender.link)
         self.assertEqual(len(sender.links), 1)
+        for invoice in (sender.invoices[0], sender.links[0]):
+            self.assertEqual(invoice["description"], "Подписка на 1 месяц")
 
     async def test_bot_gets_an_invoice_message_with_a_pay_button(self):
         """Цифровой товар продаётся счётом-сообщением, а не ссылкой.

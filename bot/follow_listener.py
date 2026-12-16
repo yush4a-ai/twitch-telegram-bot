@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timezone
 
@@ -30,16 +31,24 @@ class FollowEventListener:
         token_store: TokenStore,
         client_id: str,
         session: aiohttp.ClientSession,
+        *,
+        auth_notifier: Callable[[str], Awaitable[object]] | None = None,
     ) -> None:
         self._db = db
         self._token_store = token_store
         self._client_id = client_id
         self._session = session
+        self._auth_notifier = auth_notifier
         self._tasks: dict[str, asyncio.Task] = {}
         self._ready: dict[str, bool] = {}
         self._ready_since: dict[str, float] = {}
         self._last_message_at: dict[str, float] = {}
         self._first_attempt: set[str] = set()
+        # Уведомляем только тех, у кого подключение реально работало в этом
+        # процессе. Иначе каждый перезапуск бота слал бы письмо о давно
+        # отозванном токене и мог бы задеть уже выполненное переподключение.
+        self._ever_ready: set[str] = set()
+        self._auth_notified: set[str] = set()
         self._stop_event = asyncio.Event()
         self._running = False
         self._last_error: str | None = None
@@ -127,8 +136,40 @@ class FollowEventListener:
         }
 
     async def _sync_channels(self) -> None:
-        for raw_login in await self._db.all_token_logins():
-            login = raw_login.lower()
+        logins = {name.lower() for name in await self._db.all_token_logins()}
+        for login in self._tasks.keys() - logins:
+            task = self._tasks.pop(login)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._ready.pop(login, None)
+            self._ready_since.pop(login, None)
+        for group in (self._failed, self._first_attempt, self._ever_ready, self._auth_notified):
+            group.intersection_update(logins)
+        if isinstance(self._token_store, TokenStore):
+            self._token_store.forget_removed(logins)
+        for login in sorted(logins):
+            blocked = False
+            checker = getattr(self._token_store, "auth_blocked", None)
+            if callable(checker):
+                try:
+                    blocked = await checker(login)
+                except Exception:
+                    logger.exception(
+                        "Не удалось проверить авторизацию Twitch для %s", login
+                    )
+            if blocked:
+                task = self._tasks.get(login)
+                if task is not None and task.done():
+                    if not task.cancelled():
+                        with suppress(Exception):
+                            task.result()
+                    self._tasks.pop(login, None)
+                # Канал не «сломан»: ему нужна ручная авторизация. Не держим его
+                # среди неудачных подключений, чтобы панель не путала причины.
+                self._failed.discard(login)
+                self._ready.pop(login, None)
+                self._ready_since.pop(login, None)
+                continue
             task = self._tasks.get(login)
             if task is None or task.done():
                 if task is not None and not task.cancelled():
@@ -166,6 +207,7 @@ class FollowEventListener:
                 self._last_error = type(e).__name__
                 self._last_error_at = time.time()
                 self._failed.add(login)
+                await self._notify_auth_failure(login)
                 logger.warning(
                     "EventSub follow требует повторной авторизации: %s", login
                 )
@@ -186,6 +228,20 @@ class FollowEventListener:
             except asyncio.TimeoutError:
                 backoff = min(backoff * 2, 60)
 
+    async def _notify_auth_failure(self, login: str) -> None:
+        if login not in self._ever_ready or login in self._auth_notified:
+            return
+        self._auth_notified.add(login)
+        if self._auth_notifier is None:
+            return
+        try:
+            await self._auth_notifier(login)
+        except Exception as error:
+            logger.warning(
+                "Не удалось уведомить пользователя о повторной авторизации Twitch: %s",
+                type(error).__name__,
+            )
+
     async def _connection(
         self, login: str, broadcaster_id: str, access_token: str
     ) -> None:
@@ -202,6 +258,8 @@ class FollowEventListener:
             await self._subscribe(session_id, broadcaster_id, access_token)
             self._ready[login] = True
             self._failed.discard(login)
+            self._ever_ready.add(login)
+            self._auth_notified.discard(login)
             connected_at = time.time()
             self._ready_since[login] = connected_at
             self._last_message_at[login] = connected_at
@@ -240,7 +298,20 @@ class FollowEventListener:
                         logger.info("EventSub follow переподключён без разрыва: %s", login)
                     elif kind == "revocation":
                         status = payload.get("payload", {}).get("subscription", {}).get("status")
+                        logger.warning(
+                            "EventSub follow подписка отозвана (%s): %s", status, login
+                        )
                         if status in {"authorization_revoked", "user_removed"}:
+                            marker = getattr(self._token_store, "mark_auth_blocked", None)
+                            if callable(marker):
+                                try:
+                                    if await marker(login, access_token) is False:
+                                        return
+                                except Exception:
+                                    logger.exception(
+                                        "Не удалось отметить отзыв доступа Twitch для %s",
+                                        login,
+                                    )
                             raise TwitchAuthError(
                                 f"Twitch EventSub authorization больше не действует: {login}"
                             )

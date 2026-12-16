@@ -144,6 +144,8 @@ class BroadcastWorker:
 
     async def _deliver(self, campaign: dict, user_id: int) -> bool:
         """Отправляет одному человеку. False — если отправку сделал кто-то другой."""
+        if self._send_budget is not None:
+            await self._send_budget.wait_turn(normal=True)
         now = self._clock()
         # Отписка могла случиться, пока пачка была в полёте: пачка идёт минутами.
         if await self._db.is_broadcast_opted_out(user_id):
@@ -154,8 +156,6 @@ class BroadcastWorker:
         if not await self._db.try_claim_broadcast_recipient(
                 campaign["id"], user_id, now=now):
             return False
-        if self._send_budget is not None:
-            await self._send_budget.wait_turn(normal=True)
         try:
             await self._send_message(user_id, campaign)
         except TelegramForbiddenError:

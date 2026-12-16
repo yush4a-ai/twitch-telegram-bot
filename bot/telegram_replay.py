@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import signal
+import time
 from contextlib import suppress
 from aiogram import Dispatcher
 from aiogram.dispatcher.dispatcher import DEFAULT_BACKOFF_CONFIG
@@ -104,7 +105,7 @@ class ReplayDispatcher(Dispatcher):
             'unknown' if outcome['failed'] else 'done')
         return response is not UNHANDLED
 
-    async def recover_pending(self, bot, *, prepared=False):
+    async def recover_pending(self, bot, *, prepared=False, financial_before=None):
         db = self.workflow_data['db']
         if not prepared:
             await db.recover_telegram_updates(bot.id)
@@ -113,17 +114,30 @@ class ReplayDispatcher(Dispatcher):
         async def process(update):
             try:
                 return await self._process_update(bot, update)
+            except Exception as error:
+                if update_kind(update) != 'financial':
+                    raise
+                logger.warning("Повтор события %s отложен (%s)", update.update_id, type(error).__name__)
             finally:
                 semaphore.release()
         after_id = -1
         try:
             while True:
-                payloads = await db.pending_telegram_updates(bot.id, limit=32, after_id=after_id)
+                payloads = await db.pending_telegram_updates(
+                    bot.id, limit=32, after_id=after_id, financial_before=financial_before,
+                )
                 if not payloads:
                     break
-                for payload in payloads:
-                    update = Update.model_validate_json(payload)
-                    after_id = update.update_id
+                for after_id, kind, payload in payloads:
+                    try:
+                        update = Update.model_validate_json(payload)
+                        if update.update_id != after_id or (kind == 'financial' and update_kind(update) != kind):
+                            raise ValueError("update mismatch")
+                    except ValueError:
+                        if await db.claim_telegram_update(bot.id, after_id):
+                            await db.finish_telegram_update(bot.id, after_id, 'unknown')
+                            logger.error("Повреждено входящее событие %s", after_id)
+                        continue
                     await semaphore.acquire()
                     # Keep completed tasks until checked: no lost recovery exceptions.
                     done = {task for task in tasks if task.done()}
@@ -138,6 +152,14 @@ class ReplayDispatcher(Dispatcher):
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _retry_financial(self, bot):
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await self.recover_pending(bot, prepared=True, financial_before=time.time() - 30)
+            except Exception as error:
+                logger.warning("Повтор платежей отложен (%s)", type(error).__name__)
 
     async def start_polling(self, *bots, **kwargs):
         if len(bots) != 1:
@@ -166,7 +188,8 @@ class ReplayDispatcher(Dispatcher):
                 await self.workflow_data['db'].recover_telegram_updates(bot.id)
                 recovery = asyncio.create_task(self.recover_pending(bot, prepared=True))
                 tasks = [asyncio.create_task(self._polling(bot=bot, **data)),
-                         asyncio.create_task(self._stop_signal.wait()), recovery]
+                         asyncio.create_task(self._stop_signal.wait()), recovery,
+                         asyncio.create_task(self._retry_financial(bot))]
                 waiting = set(tasks)
                 while waiting:
                     done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)

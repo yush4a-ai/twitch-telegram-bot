@@ -185,6 +185,18 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         await dp._process_update(bot, u)
         self.assertEqual(calls, [7, 7])
 
+    async def test_damaged_update_is_retained_and_does_not_block_recovery(self):
+        await self.db.receive_telegram_update(999, 13, 'financial', '{')
+        await self.db.receive_telegram_update(999, 14, 'ordinary', ordinary(14).model_dump_json())
+        calls = []
+        async def feed(bot, update, **kwargs):
+            calls.append(update.update_id)
+        await self.dispatcher(feed).recover_pending(SimpleNamespace(id=999))
+        self.assertEqual(calls, [14])
+        cursor = await self.db.conn.execute(
+            "SELECT status, length(payload)>0 FROM telegram_update_inbox WHERE update_id=13")
+        self.assertEqual(await cursor.fetchone(), ('unknown', 1))
+
     async def test_next_update_is_journaled_while_previous_oauth_can_still_wait(self):
         from aiogram import Dispatcher
         async def incoming(*args, **kwargs):

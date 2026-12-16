@@ -241,10 +241,15 @@ class TwitchClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._session = session
+        self._token_lock = asyncio.Lock()
         self._token: str | None = None
         self._token_expires_at: float = 0.0
 
     async def _ensure_token(self) -> str:
+        async with self._token_lock:
+            return await self._ensure_token_locked()
+
+    async def _ensure_token_locked(self) -> str:
         if self._token and time.monotonic() < self._token_expires_at:
             return self._token
 
@@ -285,7 +290,8 @@ class TwitchClient:
                 ) as resp:
                     if resp.status == 401:
                         # токен мог быть отозван — обновляем и повторяем сразу
-                        self._token = None
+                        if headers["Authorization"] == f"Bearer {self._token}":
+                            self._token = None
                         headers = await self._headers()
                         continue
                     if resp.status == 429 or resp.status >= 500:
@@ -326,7 +332,20 @@ class TwitchClient:
             chunk = logins[i : i + MAX_LOGINS_PER_REQUEST]
             params = [("user_login", login) for login in chunk]
             data = await self._request(STREAMS_URL, params)
-            for item in data.get("data", []):
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ValueError("Invalid Twitch streams response")
+            requested = {login.lower() for login in chunk}
+            for item in data["data"]:
+                if (not isinstance(item, dict)
+                        or not isinstance(item.get("user_login"), str)
+                        or item["user_login"].lower() not in requested
+                        or not isinstance(item.get("id"), str) or not item["id"]
+                        or not isinstance(item.get("started_at"), str) or not item["started_at"]
+                        or type(item.get("viewer_count", 0)) is not int
+                        or item.get("viewer_count", 0) < 0
+                        or any(item.get(key) is not None and not isinstance(item[key], str)
+                               for key in ("title", "game_name", "thumbnail_url", "user_id", "game_id"))):
+                    raise ValueError("Invalid Twitch stream entry")
                 login = item["user_login"].lower()
                 result[login] = StreamInfo(
                     user_login=login,

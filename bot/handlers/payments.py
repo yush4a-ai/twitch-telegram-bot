@@ -83,7 +83,7 @@ async def _apply_message(message, service, *, refund, now):
         return None
     except Exception as error:
         logger.exception("Сбой обработки платежа: %s", type(error).__name__)
-        return None
+        raise
 
 
 async def on_successful_payment(message, billing_service, *, now=None):

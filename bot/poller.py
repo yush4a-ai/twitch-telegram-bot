@@ -7,12 +7,15 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from typing import Literal
 
+from aiohttp import ClientConnectorError, ClientError
 from aiogram import Bot
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
+    TelegramServerError,
     TelegramRetryAfter,
 )
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -39,7 +42,7 @@ from .preview_runtime import PreviewObservation, PreviewObserver
 from . import stream_thumbnail
 from .token_store import TokenStore
 from .follow_listener import FollowEventListener
-from .twitch import ClipInfo, StreamInfo, TwitchAuthError, TwitchClient
+from .twitch import MAX_LOGINS_PER_REQUEST, ClipInfo, StreamInfo, TwitchAuthError, TwitchClient
 from .notification_queue import NotificationJob, NotificationQueue
 from .category_alerts import CategoryObservation
 from .category_alert_store import CategoryAlertStore
@@ -382,6 +385,22 @@ def _chat_is_unreachable(error: BaseException) -> bool:
     return any(marker in text for marker in _UNREACHABLE_CHAT_MARKERS)
 
 
+class _ReportMetadata:
+    """Shared public Twitch results for one pass over pending reports."""
+
+    def __init__(self, twitch):
+        self.twitch = twitch
+        self.ids: dict[str, str | None] = {}
+        self.vods: dict[tuple[str, str], str | None] = {}
+        self.clips: dict[tuple[str, str, str], list[ClipInfo]] = {}
+        self.until = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def user_id(self, login: str) -> str | None:
+        if login not in self.ids:
+            self.ids[login] = await self.twitch.get_user_id(login)
+        return self.ids[login]
+
+
 class StreamPoller:
     def __init__(
         self,
@@ -420,6 +439,10 @@ class StreamPoller:
         self._stop_event = asyncio.Event()
         self._created_at = time.time()
         self._running = False
+        self._last_twitch_success: float | None = None
+        self._unobserved_logins = 0
+        self._photo_retry: dict[tuple[int, str], float] = {}
+        self._send_retry: dict[int, float] = {}
         self._last_cycle_started_at: float | None = None
         self._last_successful_cycle_at: float | None = None
         self._last_cycle_duration_seconds: float | None = None
@@ -469,8 +492,18 @@ class StreamPoller:
 
     def health_snapshot(self, now: float | None = None) -> dict[str, object]:
         snapshot_at = time.time() if now is None else now
+        error = getattr(self._live_post_updater, "last_telegram_error", None)
         snapshot = {
+            "last_telegram_error": error[1] if isinstance(error, tuple) else None,
+            "last_telegram_error_age_seconds": (
+                max(0.0, snapshot_at - error[0]) if isinstance(error, tuple) else None
+            ),
             "running": self._running,
+            "unobserved_logins": self._unobserved_logins,
+            "last_twitch_success_age_seconds": (
+                max(0.0, snapshot_at - self._last_twitch_success)
+                if self._last_twitch_success is not None else None
+            ),
             "last_cycle_started_at": self._last_cycle_started_at,
             "last_successful_cycle_at": self._last_successful_cycle_at,
             "last_successful_cycle_age_seconds": (
@@ -525,6 +558,7 @@ class StreamPoller:
         retries: int = 1,
         permanent_failure_is_success: bool = False,
         unavailable_chat_id: int | None = None,
+        raise_on_uncertain_send: bool = False,
     ):
         """Единая точка вызова Telegram API из поллера.
 
@@ -558,10 +592,16 @@ class StreamPoller:
                 # Для удаления «нет такого сообщения» и «бот больше не участник»
                 # означают, что локальную ссылку на пост всё равно можно забыть.
                 return None if permanent_failure_is_success else _FAILED
-            except TelegramNetworkError as e:
+            except (TelegramNetworkError, TelegramServerError, TimeoutError) as e:
+                if isinstance(self._live_post_updater, LivePostUpdater):
+                    self._live_post_updater.record_telegram_error(e)
+                if raise_on_uncertain_send and not isinstance(e.__cause__, ClientConnectorError):
+                    raise
                 logger.warning("%s: сеть недоступна (%s)", description, e)
                 return _FAILED
             except Exception:
+                if raise_on_uncertain_send:
+                    raise
                 logger.exception("%s: неожиданная ошибка", description)
                 return _FAILED
         return _FAILED
@@ -995,16 +1035,40 @@ class StreamPoller:
             *(login for _chat_id, login, _stream_id, _message_id in paused_media),
         ]))
         if not logins:
+            self._unobserved_logins = 0
+            self._last_twitch_success = time.time()
             self._publish_preview_observations(())
             return
         queued_starts = (
             await self._db.snapshot_queued_live_starts()
             if self._notification_queue_enabled else set()
         )
+        if self._notification_queue_enabled and self._notification_digest_enabled:
+            queued_starts.update(await self._db.digest_starts())
         telegram_channel_ids = await self._db.telegram_channel_ids()
         last_stream_ends = await self._db.snapshot_last_stream_ends()
-        live_streams = await self._twitch.get_live_streams(logins)
+        live_streams = {}
+        unknown = set()
+        first_failure = None
+        for offset in range(0, len(logins), MAX_LOGINS_PER_REQUEST):
+            chunk = logins[offset:offset + MAX_LOGINS_PER_REQUEST]
+            try:
+                live_streams.update(await self._twitch.get_live_streams(chunk))
+            except (ClientError, TimeoutError, ValueError, RuntimeError) as error:
+                unknown.update(chunk)
+                first_failure = first_failure or error
         now = time.time()
+        self._unobserved_logins = len(unknown)
+        if first_failure is not None:
+            logins = [login for login in logins if login not in unknown]
+            if not logins:
+                raise first_failure
+            paused_media = [row for row in paused_media if row[1] not in unknown]
+        else:
+            self._last_twitch_success = now
+        self._send_retry = {chat: at for chat, at in self._send_retry.items() if at > now}
+        self._photo_retry = {key: deadline for key, deadline in self._photo_retry.items()
+                             if deadline > now}
         follower_snapshot_cache: dict[str, int | None] = {}
 
         for login in logins:
@@ -1133,6 +1197,8 @@ class StreamPoller:
                     )
                     reconnect = reconnect or restart_reconnect
                     continuing_session = same_stream or reconnect
+                    effective_stream_id = last_stream_id if reconnect else stream.stream_id
+                    photo_allowed = (chat_id, login) not in self._photo_retry
                     # живой пост о старте стрима всегда публикуется в исходный чат —
                     # привязка к личке (post_recipient) влияет только на финальный отчёт
 
@@ -1183,7 +1249,7 @@ class StreamPoller:
                                 message_kind = last_message_kind
                                 if (
                                     thumbnail_destination
-                                    and (thumbnail_refresh_due or photo_fallback_due or message_kind == "text")
+                                    and photo_allowed and (thumbnail_refresh_due or photo_fallback_due)
                                     and thumbnail_url is not None
                                     and message_kind != "video"
                                 ):
@@ -1259,7 +1325,7 @@ class StreamPoller:
                                     chat_id, login, title, stream.viewer_count, game_name, return_note,
                                     silent=True,
                                     include_track_link=include_track_link,
-                                    stream=stream,
+                                    stream=stream, logical_stream_id=effective_stream_id,
                                 ) if await self._viewer_allows_private_alert(
                                     chat_id, login, title, game_name,
                                 ) else None
@@ -1285,12 +1351,13 @@ class StreamPoller:
                                     )
                                     if ended is not LivePostUpdateResult.UPDATED:
                                         continue
-                                    await self._db.mark_live_post_ended_if_current(
+                                    if not await self._db.mark_live_post_ended_if_current(
                                         chat_id,
                                         login,
                                         last_stream_id or stream.stream_id,
                                         last_message_id,
-                                    )
+                                    ):
+                                        continue
                                 if stats_sent:
                                     await self._db.clear_finished_session(chat_id, login)
                                 else:
@@ -1356,7 +1423,7 @@ class StreamPoller:
                                 await self._notify(
                                     chat_id, login, title, stream.viewer_count, game_name, return_note,
                                     include_track_link=include_track_link,
-                                    stream=stream,
+                                    stream=stream, logical_stream_id=effective_stream_id,
                                 ) if await self._viewer_allows_private_alert(
                                     chat_id, login, title, game_name,
                                 ) else None
@@ -1367,7 +1434,6 @@ class StreamPoller:
                     # сессии — иначе накопленные viewer_sum/peak_viewers/samples
                     # обнулятся или расколются между двумя stream_id, и итоговый отчёт
                     # не увидит часть до рестарта
-                    effective_stream_id = last_stream_id if reconnect else stream.stream_id
                     effective_started_at = (
                         _stream_started_at or stream.started_at
                         if continuing_session
@@ -1384,6 +1450,8 @@ class StreamPoller:
                         stream_started_at=effective_started_at,
                         last_seen_live_at=now,
                         message_kind=message_kind,
+                        **({"attach_live_send": True}
+                           if message_id is not None and message_id != last_message_id else {}),
                         **({"queued_go_live": True} if queue_go_live else {}),
                         **({"preserve_live_message": True} if queue_waiting else {}),
                         **({"broadcaster_id": stream.broadcaster_id}
@@ -1408,6 +1476,8 @@ class StreamPoller:
                         and message_id is not None
                         and thumbnail_url is not None
                         and message_kind == "text"
+                        and photo_allowed and photo_result is None
+                        and (message_id != last_message_id or thumbnail_refresh_due)
                     ):
                         photo_result = await self._refresh_thumbnail(
                             chat_id,
@@ -1444,7 +1514,7 @@ class StreamPoller:
                     ):
                         media_url = (
                             thumbnail_url
-                            if thumbnail_destination and (thumbnail_refresh_due or photo_fallback_due or message_kind == "text")
+                            if thumbnail_destination and photo_allowed and (thumbnail_refresh_due or photo_fallback_due)
                             and message_kind != "video"
                             else None
                         )
@@ -1452,6 +1522,8 @@ class StreamPoller:
                             chat_id, login, effective_stream_id, message_id, media_url,
                         ))
                     retry_after = photo_result.retry_after if photo_result is not None else None
+                    if retry_after is not None:
+                        self._photo_retry[chat_id, login] = now + retry_after
                     if thumbnail_refresh_due and (
                         media_url is not None
                         or retry_after is not None
@@ -1511,7 +1583,6 @@ class StreamPoller:
                         )
 
             await self._flush_sample_batches(pending_samples)
-            await self._flush_notification_digests(now)
             if update_requests:
                 await NotificationQueue(self._db).request_live_updates(
                     update_requests, now=now
@@ -1522,6 +1593,7 @@ class StreamPoller:
             else:
                 self._thumbnail_refresh.pop(login, None)
 
+        await self._flush_notification_digests(now, unknown=unknown)
         if paused_media and (
             self._paused_media_cleanup_task is None
             or self._paused_media_cleanup_task.done()
@@ -1546,17 +1618,23 @@ class StreamPoller:
                     twitch_started_at=stream.started_at if stream is not None else None,
                 )
                 for login in logins
-            )
+            ),
+            unknown=unknown,
         )
+        if first_failure is not None:
+            raise first_failure
 
     def _publish_preview_observations(
-        self, observations: tuple[PreviewObservation, ...]
+        self, observations: tuple[PreviewObservation, ...], *, unknown: set[str] | None = None,
     ) -> None:
         observer = self._preview_observer
         if observer is None:
             return
         try:
-            observer.observe_cycle(observations)
+            if unknown:
+                observer.observe_cycle(observations, unknown=unknown)
+            else:
+                observer.observe_cycle(observations)
         except Exception as error:
             logger.warning(
                 "Preview observer пропустил poll cycle: %s", type(error).__name__
@@ -1739,6 +1817,7 @@ class StreamPoller:
 
     async def _send_pending_stats(self) -> None:
         now = time.time()
+        metadata = _ReportMetadata(self._twitch)
         # Outbox — самостоятельный durable источник истины. Его нельзя обходить
         # только через tracked_channels: startup reconciliation намеренно удаляет
         # tracking недоступного Telegram-канала, но pending delivery всё равно должна
@@ -1818,7 +1897,7 @@ class StreamPoller:
                 saved = await self._send_stats(
                     chat_id, login, stream_id, title, started_at,
                     peak_viewers, viewer_sum, viewer_samples, followers_at_start,
-                    deliver=False, ended_at=offline_since,
+                    deliver=False, ended_at=offline_since, metadata=metadata,
                 )
                 if saved:
                     await self._db.finalize_report_session(chat_id, login, stream_id)
@@ -1839,7 +1918,7 @@ class StreamPoller:
                 await self._send_stats(
                     chat_id, login, stream_id, title, started_at,
                     peak_viewers, viewer_sum, viewer_samples, followers_at_start,
-                    deliver=False, ended_at=offline_since,
+                    deliver=False, ended_at=offline_since, metadata=metadata,
                 )
                 await self._db.add_deferred_report(
                     recipient_chat_id, chat_id, login, stream_id, offline_since
@@ -1864,7 +1943,7 @@ class StreamPoller:
                 viewer_samples,
                 followers_at_start,
                 deliver=recipient_chat_id is not None,
-                ended_at=offline_since,
+                ended_at=offline_since, metadata=metadata,
             )
             if delivered:
                 if recipient_chat_id is not None:
@@ -1926,6 +2005,7 @@ class StreamPoller:
         followers_at_start: int | None,
         deliver: bool = True,
         ended_at: float | None = None,
+        metadata: _ReportMetadata | None = None,
     ) -> bool:
         """deliver=False — сохранить итоги без автоматической отправки.
         Используется при выключенном автоотчёте и во время тихих часов;
@@ -1972,7 +2052,7 @@ class StreamPoller:
                 raw_raid_events = _load_json_list(raid_events_json)
             raid_detection_enabled = await self._db.get_raid_detection_enabled(chat_id, login)
             raid_events = raw_raid_events if raid_detection_enabled else []
-            top_clips = await self._fetch_top_clips(login, started_at)
+            metadata = metadata or _ReportMetadata(self._twitch)
 
             samples = await self._db.get_stream_samples(chat_id, login, stream_id)
             samples, viewer_spikes = _detect_viewer_spikes(samples)
@@ -1988,7 +2068,7 @@ class StreamPoller:
             # _fetch_and_save_vod заново читать сырые данные — иначе таймкод «Пик
             # зрителей» в VOD мог бы указывать ровно на выброшенный из отчёта всплеск
             vod_url = await self._fetch_and_save_vod(
-                chat_id, login, stream_id, started_at, samples
+                chat_id, login, stream_id, started_at, samples, metadata=metadata,
             )
 
             history = await self._db.get_history_stats(
@@ -1998,6 +2078,7 @@ class StreamPoller:
             # при отложенной отправке HTML не собираем: сводка построит его заново,
             # когда пользователь попросит показать отчёт
             if deliver and report_format != "brief":
+                top_clips = await self._fetch_top_clips(login, started_at, metadata=metadata)
                 # сборка HTML — синхронная и тяжёлая (тысячи точек графика и ников):
                 # в event loop она подвешивала бы весь бот на время формирования
                 report_html = await asyncio.to_thread(
@@ -2126,8 +2207,7 @@ class StreamPoller:
     async def _deliver_persisted_report(self, delivery: ReportDelivery) -> bool:
         """Доставляет только pending-части automatic report из persistent outbox.
 
-        True означает terminal outcome: COMPLETE либо постоянный отказ. False —
-        временная ошибка; строка и tracked session остаются для следующего poll.
+        True завершает автоматическую доставку. False оставляет её на следующий цикл.
         """
         if delivery.terminal_failed or delivery.complete:
             return True
@@ -2162,23 +2242,18 @@ class StreamPoller:
                     delivery, "destination_rejected", time.time()
                 )
                 return True
-            sent = await self._tg_call(
+            sent = await self._send_report_part(
+                delivery,
+                "text",
                 lambda: self._bot.send_message(
                     delivery.recipient_chat_id, delivery.text_payload
                 ),
                 f"Итоговый отчёт в {mask_chat_id(delivery.recipient_chat_id)}",
-                permanent_failure_is_success=True,
             )
             if sent is _FAILED:
-                await self._db.defer_report_delivery_retry(delivery, time.time())
                 return False
             if sent is None:
-                await self._db.mark_report_delivery_terminal(
-                    delivery, "text_permanent_failure", time.time()
-                )
                 return True
-            # Это максимально близкая к Telegram-return локальная фиксация. Между
-            # этими двумя await всё равно остаётся неизбежное exactly-once окно.
             await self._db.mark_report_text_sent(delivery, time.time())
 
         if delivery.report_format == "brief":
@@ -2216,21 +2291,46 @@ class StreamPoller:
                 f"stream_{delivery.twitch_login}_{delivery.stream_id}.html"
             ),
         )
-        sent = await self._tg_call(
+        sent = await self._send_report_part(
+            delivery,
+            "html",
             lambda: self._bot.send_document(delivery.recipient_chat_id, file),
             f"HTML-отчёт в {mask_chat_id(delivery.recipient_chat_id)}",
-            permanent_failure_is_success=True,
         )
         if sent is _FAILED:
-            await self._db.defer_report_delivery_retry(delivery, time.time())
             return False
-        if sent is None:
-            await self._db.mark_report_delivery_terminal(
-                delivery, "html_permanent_failure", time.time()
-            )
-            return True
-        await self._db.mark_report_html_sent(delivery, time.time())
+        if sent is not None:
+            await self._db.mark_report_html_sent(delivery, time.time())
         return True
+
+    async def _send_report_part(
+        self, delivery: ReportDelivery, part: Literal["text", "html"], send, description: str
+    ):
+        if not await self._db.claim_report_part(delivery, part, time.time()):
+            return _FAILED
+        try:
+            sent = await self._tg_call(
+                send,
+                description,
+                permanent_failure_is_success=True,
+                raise_on_uncertain_send=True,
+            )
+        except Exception as error:
+            logger.warning(
+                "%s: исход отправки неизвестен (%s), автоматический повтор отменён",
+                description,
+                type(error).__name__,
+            )
+            return None
+        if sent is _FAILED:
+            await self._db.defer_report_delivery_retry(
+                delivery, time.time(), claimed_part=part
+            )
+        elif sent is None:
+            await self._db.mark_report_delivery_terminal(
+                delivery, f"{part}_permanent_failure", time.time()
+            )
+        return sent
 
     @staticmethod
     def _build_comparison(
@@ -2308,6 +2408,7 @@ class StreamPoller:
         stream_id: str,
         started_at: str,
         samples: list[tuple[float, int, str, str]],
+        *, metadata: _ReportMetadata | None = None,
     ) -> str | None:
         """Ищет VOD только что завершённого стрима и сохраняет его вместе с таймкодами
         ключевых моментов (смена игры, пик зрителей) — если у канала запись стрима
@@ -2318,10 +2419,14 @@ class StreamPoller:
         может указать на тот же выброс, который текстовый отчёт отмечает как
         вероятную накрутку и исключает из статистики."""
         try:
-            broadcaster_id = await self._twitch.get_user_id(login)
+            metadata = metadata or _ReportMetadata(self._twitch)
+            broadcaster_id = await metadata.user_id(login)
             if broadcaster_id is None:
                 return None
-            vod_url = await self._twitch.get_latest_vod_url(broadcaster_id, stream_id)
+            key = (broadcaster_id, stream_id)
+            if key not in metadata.vods:
+                metadata.vods[key] = await self._twitch.get_latest_vod_url(broadcaster_id, stream_id)
+            vod_url = metadata.vods[key]
         except Exception:
             logger.exception("Не удалось получить VOD для %s", login)
             return None
@@ -2337,17 +2442,22 @@ class StreamPoller:
         await self._db.save_vod(chat_id, login, stream_id, vod_url, None, json.dumps(chapters))
         return vod_url
 
-    async def _fetch_top_clips(self, login: str, started_at: str) -> list[ClipInfo]:
+    async def _fetch_top_clips(
+        self, login: str, started_at: str, *, metadata: _ReportMetadata | None = None,
+    ) -> list[ClipInfo]:
         """Топ-3 клипа канала за время стрима. Клипы создаются зрителями по горячим
         моментам — их появление на Twitch может немного отставать от реального
         времени, поэтому берём небольшой запас после текущего момента не требуется:
         started_at..сейчас уже покрывает всё, что успели нарезать во время эфира."""
         try:
-            broadcaster_id = await self._twitch.get_user_id(login)
+            metadata = metadata or _ReportMetadata(self._twitch)
+            broadcaster_id = await metadata.user_id(login)
             if broadcaster_id is None:
                 return []
-            ended_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            return await self._twitch.get_top_clips(broadcaster_id, started_at, ended_at)
+            key = (broadcaster_id, started_at, metadata.until)
+            if key not in metadata.clips:
+                metadata.clips[key] = await self._twitch.get_top_clips(*key)
+            return list(metadata.clips[key])
         except Exception:
             logger.exception("Не удалось получить клипы для %s", login)
             return []
@@ -2528,7 +2638,7 @@ class StreamPoller:
             job.chat_id, job.twitch_login, title, viewers, game_name,
             _build_return_note(last_end),
             include_track_link=include_track_link,
-            direct=True,
+            direct=True, logical_stream_id=job.logical_stream_id,
         )
         if message_id is None:
             if job.chat_id > 0 and not await self._db.is_personal_channel_active(
@@ -2536,9 +2646,15 @@ class StreamPoller:
             ):
                 return NotificationOutcome.STALE
             raise RuntimeError("queued Telegram send returned no message")
+        return await self._attach_queued_post(job, message_id)
+
+    async def _attach_queued_post(self, job: NotificationJob, message_id: int) -> NotificationOutcome:
         if not await self._db.set_live_message_if_current(
             job.chat_id, job.twitch_login, job.logical_stream_id, message_id
         ):
+            current = await self._db.get_live_post_state(job.chat_id, job.twitch_login)
+            if current is not None and current.message_id == message_id:
+                return NotificationOutcome.STALE
             try:
                 await self._bot.delete_message(job.chat_id, message_id)
             except Exception as error:
@@ -2675,7 +2791,7 @@ class StreamPoller:
             replacement = await self._replace_live_post_if_current(
                 job.chat_id, job.twitch_login, job.logical_stream_id,
                 state.message_id, title, viewers, game_name, return_note,
-                include_track_link=include_track_link,
+                include_track_link=include_track_link, queued_job=job,
             )
             if replacement is None:
                 raise RuntimeError("queued live replacement retry later")
@@ -2806,7 +2922,9 @@ class StreamPoller:
         )
         return text, keyboard
 
-    async def _flush_notification_digests(self, now: float) -> None:
+    async def _flush_notification_digests(
+        self, now: float, *, unknown: set[str] | None = None,
+    ) -> None:
         """Отправляет накопленные сводки: несколько каналов одним сообщением."""
         if not self._notification_digest_enabled:
             return
@@ -2814,11 +2932,25 @@ class StreamPoller:
             now=now, window_seconds=self._notification_digest_window
         )
         for chat_id in chat_ids:
-            entries = await self._db.notification_digest_entries(chat_id, limit=200)
+            if self._telegram_send_budget is not None:
+                await self._telegram_send_budget.wait_turn(normal=True)
+            active = {row[0] for row in await self._db.list_personal_channel_status(chat_id)
+                      if not row[4]}
+            entries = []
+            suppressed = []
+            for row in await self._db.active_digest_entries(chat_id):
+                _, login, title, game, _, live = row
+                if unknown and login in unknown:
+                    continue
+                if (not live or login not in active
+                        or not await self._viewer_allows_private_alert(chat_id, login, title, game)):
+                    suppressed.append(row[0])
+                elif not await self._private_alert_in_quiet_hours(chat_id, login):
+                    entries.append(row[:5])
+            await self._db.mark_notification_digest_sent(suppressed, now=now)
             if not entries:
                 continue
-            total = await self._db.notification_digest_pending_count(chat_id)
-            text, keyboard = self._build_digest_message(entries, total)
+            text, keyboard = self._build_digest_message(entries, len(entries))
             sent = await self._tg_call(
                 lambda: self._bot.send_message(chat_id, text, reply_markup=keyboard),
                 f"Сводка уведомлений в {mask_chat_id(chat_id)}",
@@ -2848,6 +2980,7 @@ class StreamPoller:
         direct: bool = False,
         respect_viewer_filter: bool = True,
         stream: StreamInfo | None = None,
+        logical_stream_id: str | None = None,
     ) -> int | None:
         if chat_id > 0 and not await self._db.is_personal_channel_active(chat_id, login):
             return None
@@ -2891,13 +3024,38 @@ class StreamPoller:
                 if direct:
                     raise NotificationRetryAfter(60.0)
                 return None
-            return await self._bot.send_message(
-                chat_id,
-                content.html,
-                reply_markup=content.reply_markup,
-                disable_web_page_preview=True,
-                disable_notification=silent,
-            )
+            if not direct and self._send_retry.get(chat_id, 0) > time.time():
+                return None
+            attempt = None
+            if logical_stream_id is not None:
+                attempt, recovered = await self._db.begin_live_send(chat_id, login, logical_stream_id)
+                if attempt is None:
+                    if recovered is None and direct:
+                        raise NotificationTerminalError("unconfirmed go-live")
+                    return recovered
+            try:
+                result = await self._bot.send_message(
+                    chat_id, content.html, reply_markup=content.reply_markup,
+                    disable_web_page_preview=True, disable_notification=silent,
+                )
+            except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, ClientConnectorError) as error:
+                if isinstance(error, TelegramRetryAfter) and not direct:
+                    self._send_retry[chat_id] = time.time() + error.retry_after
+                if attempt is not None:
+                    await self._db.finish_live_send(attempt, None)
+                raise
+            except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
+                if direct and isinstance(self._live_post_updater, LivePostUpdater):
+                    self._live_post_updater.record_telegram_error(error)
+                if isinstance(error.__cause__, ClientConnectorError):
+                    if attempt is not None:
+                        await self._db.finish_live_send(attempt, None)
+                elif direct:
+                    raise NotificationTerminalError("unconfirmed go-live") from error
+                raise
+            if attempt is not None:
+                await self._db.finish_live_send(attempt, result.message_id)
+            return result.message_id
         message = (
             await send() if direct else await self._tg_call(
                 send,
@@ -2907,7 +3065,7 @@ class StreamPoller:
         )
         if message is _FAILED or message is None:
             return None
-        return message.message_id
+        return message
 
     async def _edit_private_ended(
         self,
@@ -3136,6 +3294,7 @@ class StreamPoller:
         *,
         include_track_link: bool,
         stream: StreamInfo | None = None,
+        queued_job: NotificationJob | None = None,
     ) -> int | None:
         async with self._live_post_updater.serialized(chat_id, message_id):
             state = await self._db.get_live_post_state(chat_id, login)
@@ -3149,11 +3308,13 @@ class StreamPoller:
                 await self._bot.delete_message(chat_id, message_id)
             except (TelegramForbiddenError, TelegramBadRequest):
                 pass
+            except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter, TimeoutError):
+                return message_id
             if not await self._db.clear_live_message_if_current(
                 chat_id, login, logical_stream_id, message_id
             ):
                 return None
-            return await self._notify(
+            replacement = await self._notify(
                 chat_id,
                 login,
                 title,
@@ -3163,5 +3324,9 @@ class StreamPoller:
                 silent=True,
                 include_track_link=include_track_link,
                 respect_viewer_filter=False,
-                stream=stream,
+                stream=stream, logical_stream_id=logical_stream_id,
             )
+            if replacement is not None and queued_job is not None:
+                if await self._attach_queued_post(queued_job, replacement) is NotificationOutcome.STALE:
+                    return message_id
+            return replacement

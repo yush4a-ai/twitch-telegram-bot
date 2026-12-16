@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import tempfile
 import shutil
 import sqlite3
 import time
@@ -80,18 +82,28 @@ def create_backup(
             f"Мало места для копии базы: свободно {free} байт, нужно {required}"
         )
 
+    with tempfile.NamedTemporaryFile(dir=backup_dir, prefix=".backup-", delete=False) as handle:
+        temporary = Path(handle.name)
     try:
         # Важно: sqlite3.Connection как контекстный менеджер только коммитит, но не
         # закрывает файл. Незакрытое соединение блокирует копию на Windows и мешает
         # последующей ротации.
         with closing(sqlite3.connect(str(source))) as original, closing(
-            sqlite3.connect(str(destination))
+            sqlite3.connect(str(temporary))
         ) as copy:
             original.backup(copy, pages=256, sleep=0.1)
-    except BaseException:
-        # Неполный файл не должен выглядеть как рабочая копия.
-        destination.unlink(missing_ok=True)
-        raise
+            if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("backup failed quick_check")
+        # Publish only a closed, verified file. A concurrent backup cannot be overwritten.
+        while True:
+            try:
+                os.link(temporary, destination)
+                break
+            except FileExistsError:
+                destination = backup_dir / f"{prefix}-{stamp}-{counter}.db"
+                counter += 1
+    finally:
+        temporary.unlink(missing_ok=True)
 
     removed = _prune(backup_dir, prefix, retention)
     if removed:
@@ -107,6 +119,7 @@ async def run_backup_loop(
     retention: int = DEFAULT_RETENTION,
     prefix: str = DEFAULT_PREFIX,
     stop_event: asyncio.Event | None = None,
+    status: dict | None = None,
 ) -> None:
     """Раз в сутки делает копию; сбой одной копии не останавливает цикл."""
     while stop_event is None or not stop_event.is_set():
@@ -118,10 +131,14 @@ async def run_backup_loop(
                 prefix=prefix,
                 retention=retention,
             )
+            if status is not None:
+                status.update(last_attempt_at=time.time(), last_attempt_failed=False)
             logger.info("Резервная копия базы создана: %s", path.name)
         except asyncio.CancelledError:
             raise
         except Exception:
+            if status is not None:
+                status.update(last_attempt_at=time.time(), last_attempt_failed=True)
             # Копия не должна ронять бота: следующая попытка будет через интервал.
             logger.exception("Не удалось создать резервную копию базы")
         try:

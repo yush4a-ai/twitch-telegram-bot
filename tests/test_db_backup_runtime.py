@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import unittest
+from unittest.mock import patch
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,26 @@ class CreateBackupTests(unittest.TestCase):
                 self.assertEqual(
                     copy.execute("SELECT COUNT(*) FROM sample").fetchone()[0], 25
                 )
+
+    def test_partial_backup_is_never_visible_and_is_removed_after_error(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "bot.db"
+            _seed(source)
+            backups = root / "backups"
+            snapshots = []
+
+            class Interrupted(sqlite3.Connection):
+                def backup(self, *args, **kwargs):
+                    snapshots.extend(backups.glob("auto-*.db"))
+                    raise sqlite3.OperationalError("interrupted")
+
+            connect = sqlite3.connect
+            with patch("bot.db_backup.sqlite3.connect", lambda path: connect(path, factory=Interrupted)):
+                with self.assertRaises(sqlite3.OperationalError):
+                    create_backup(source, backups)
+            self.assertEqual(snapshots, [])
+            self.assertEqual(list(backups.iterdir()), [])
 
     def test_existing_backup_is_never_overwritten(self):
         with TemporaryDirectory() as directory:

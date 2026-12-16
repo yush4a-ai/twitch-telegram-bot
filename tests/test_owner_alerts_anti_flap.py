@@ -20,6 +20,7 @@ def snapshot(*, twitch="ok", database_error=False, awaiting_access=None):
         "twitch": {"state": twitch},
         "queues": {"failed_jobs": 0},
         "errors": {"database": "ошибка" if database_error else None},
+        "generated_at": 1000.0,
         "backup": {"last_backup_at": 1000.0},
     }
     if awaiting_access is not None:

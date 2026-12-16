@@ -118,7 +118,9 @@ class PreviewArtifactProvider(Protocol):
 
 
 class PreviewObserver(Protocol):
-    def observe_cycle(self, observations: Sequence[PreviewObservation]) -> None: ...
+    def observe_cycle(
+        self, observations: Sequence[PreviewObservation], *, unknown: set[str] | None = None,
+    ) -> None: ...
 
 
 class _NoopPreviewArtifactSession:
@@ -145,7 +147,9 @@ class DisabledPreviewObserver:
     def __init__(self, disabled_reason: str = "startup_error") -> None:
         self._disabled_reason = disabled_reason
 
-    def observe_cycle(self, observations: Sequence[PreviewObservation]) -> None:
+    def observe_cycle(
+        self, observations: Sequence[PreviewObservation], *, unknown: set[str] | None = None,
+    ) -> None:
         return None
 
     def start(self) -> None:
@@ -308,11 +312,14 @@ class PreviewManager:
             )
             return None
 
-    def observe_cycle(self, observations: Sequence[PreviewObservation]) -> None:
+    def observe_cycle(
+        self, observations: Sequence[PreviewObservation], *, unknown: set[str] | None = None,
+    ) -> None:
         if not self._enabled or not self._accepting:
             return
         observed_at = self._clock()
-        latest: dict[str, _Observed] = {}
+        # Keep the original timestamp so stale observations still expire.
+        latest = {login: self._latest[login] for login in (unknown or ()) if login in self._latest}
         for observation in observations:
             latest[observation.twitch_login] = _Observed(observation, observed_at)
         self._latest = latest
