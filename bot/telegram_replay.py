@@ -9,7 +9,8 @@ from aiogram import Dispatcher
 from aiogram.dispatcher.dispatcher import DEFAULT_BACKOFF_CONFIG
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.methods import TelegramMethod
-from aiogram.types import Update
+from aiogram.client.default import Default
+from aiogram.types import LinkPreviewOptions, Update
 
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,9 @@ def dump_update(update) -> str:
     журнал, чтобы причину было видно.
     """
     try:
-        return update.model_dump_json()
+        # Telegram never sent aiogram's Default placeholders. Serializing them
+        # can turn an otherwise valid command into a diagnostic envelope.
+        return update.model_dump_json(exclude_unset=True)
     except Exception as error:
         broken = []
         for name in sorted(getattr(update, "model_fields_set", ()) or ()):
@@ -65,8 +68,44 @@ def update_kind(update):
     message = update.message or update.business_message
     if message is not None and (message.successful_payment or message.refunded_payment):
         return 'financial'
-    fields = sorted(name for name in update.model_fields_set if name != 'update_id')
+    fields = sorted(name for name in update.model_fields_set
+                    if name != 'update_id' and getattr(update, name, None) is not None)
     return fields[0] if fields else 'unknown'
+
+
+def _restore_preview_defaults(value):
+    """Undo default=str only for known aiogram placeholders in old envelopes."""
+    if isinstance(value, list):
+        for item in value:
+            _restore_preview_defaults(item)
+    elif isinstance(value, dict):
+        options = value.get('link_preview_options')
+        if isinstance(options, dict):
+            for name, field in LinkPreviewOptions.model_fields.items():
+                if isinstance(field.default, Default) and options.get(name) == str(field.default):
+                    del options[name]
+        for item in value.values():
+            _restore_preview_defaults(item)
+
+
+def _restore_update(payload, expected_id, kind):
+    raw = json.loads(payload)
+    if not isinstance(raw, dict) or raw.get('update_id') != expected_id:
+        raise ValueError('update mismatch')
+    if 'unserializable' in raw:
+        raw = raw.get('payload')
+        _restore_preview_defaults(raw)
+    update = Update.model_validate(raw)
+    # A diagnostic wrapper alone is a valid pydantic Update with no event.
+    # Dispatching it would acknowledge a command no handler could receive.
+    events = [name for name in Update.model_fields
+              if name != 'update_id' and getattr(update, name) is not None]
+    if update.update_id != expected_id or len(events) != 1:
+        raise ValueError('missing or ambiguous Telegram event')
+    actual = update_kind(update)
+    if actual != kind and not (kind == 'ordinary' and actual != 'financial'):
+        raise ValueError('unexpected Telegram event kind')
+    return update
 
 
 class ReplayDispatcher(Dispatcher):
@@ -130,10 +169,8 @@ class ReplayDispatcher(Dispatcher):
                     break
                 for after_id, kind, payload in payloads:
                     try:
-                        update = Update.model_validate_json(payload)
-                        if update.update_id != after_id or (kind == 'financial' and update_kind(update) != kind):
-                            raise ValueError("update mismatch")
-                    except ValueError:
+                        update = _restore_update(payload, after_id, kind)
+                    except (ValueError, RecursionError):
                         if await db.claim_telegram_update(bot.id, after_id):
                             await db.finish_telegram_update(bot.id, after_id, 'unknown')
                             logger.error("Повреждено входящее событие %s", after_id)

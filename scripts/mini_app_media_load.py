@@ -244,6 +244,10 @@ class _FakeProvider:
                 rss, cpu = _child_usage(
                     pid, self.child_handles.get(pid), exited=process.returncode is not None,
                 )
+            except ProcessLookupError:
+                # The OS has already reaped this child, but asyncio may still
+                # have its exit callback queued. Keep its sampled and final CPU.
+                continue
             except OSError:
                 if process.returncode is None:
                     raise

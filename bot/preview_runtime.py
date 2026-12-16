@@ -256,6 +256,9 @@ class PreviewManager:
         self._interval = max(0.0, float(interval_seconds))
         self._job_timeout = max(0.001, float(job_timeout_seconds))
         self._cleanup_timeout = min(1.0, self._job_timeout)
+        # Hand off promptly, but allow a capture to terminate (3s), escalate
+        # (2s) and release outstanding snapshots (2s) before cancelling it.
+        self._session_close_timeout = min(8.0, self._job_timeout)
         self._lease_seconds = max(0.0, float(poll_interval_seconds) * 2)
         self._build_content = build_content
         self._clock = clock
@@ -284,6 +287,7 @@ class PreviewManager:
         self._session_tasks: set[asyncio.Task] = set()
         self._job_tasks: set[asyncio.Task] = set()
         self._cleanup_tasks: set[asyncio.Task] = set()
+        self._closing_tasks: set[asyncio.Task] = set()
         self._late_provider_tasks: set[asyncio.Task] = set()
         self._latest_observation_at: float | None = None
         self._last_success_at: float | None = None
@@ -669,6 +673,9 @@ class PreviewManager:
                     # Держать запись до следующего обновления незачем: закрываем её
                     # и включаемся заново через интервал — поток всё это время не
                     # качается, а слот успевает обслужить другие каналы.
+                    if record.provider_operation is not None:
+                        # A timed-out release may still own the artifact.
+                        await self._wait_record_operation(record)
                     await self._close_record_session(record)
                     record.provider_session = None
                     record.close_started = False
@@ -782,7 +789,7 @@ class PreviewManager:
         if value is None:
             return
         session = value
-        self._schedule_cleanup(session.close(), "late provider session close")
+        self._schedule_close(session, "late provider session close")
 
     def _handle_late_artifact(
         self,
@@ -830,14 +837,22 @@ class PreviewManager:
         if session is None or record.close_started:
             return
         record.close_started = True
-        await self._bounded_cleanup(session.close(), "provider session close")
+        task = self._schedule_close(session, "provider session close")
+        # A new physical stream may cancel this session during the wait.
+        # The manager owns the close task independently of the old session.
+        await asyncio.wait({task}, timeout=self._cleanup_timeout)
 
-    def _schedule_cleanup(
-        self, operation: Awaitable[object], description: str
+    def _schedule_close(
+        self, session: PreviewArtifactSession, description: str
     ) -> asyncio.Task:
-        task = asyncio.create_task(self._bounded_cleanup(operation, description))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        task = asyncio.create_task(
+            self._bounded_cleanup(
+                session.close(), description, timeout=self._session_close_timeout
+            ),
+            name="preview-session-close",
+        )
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
         return task
 
     async def _bounded_cleanup(
@@ -847,6 +862,7 @@ class PreviewManager:
         *,
         record: _ManagedSession | None = None,
         on_late_result: Callable[[object], None] | None = None,
+        timeout: float | None = None,
     ) -> None:
         task = asyncio.create_task(operation)
         if record is not None:
@@ -854,7 +870,7 @@ class PreviewManager:
         late_handler = on_late_result or (lambda _value: None)
         try:
             done, _pending = await asyncio.wait(
-                {task}, timeout=self._cleanup_timeout
+                {task}, timeout=self._cleanup_timeout if timeout is None else timeout
             )
             if not done:
                 task.cancel()
@@ -957,6 +973,10 @@ class PreviewManager:
             if not cleanups:
                 break
             await asyncio.gather(*cleanups, return_exceptions=True)
+        # CaptureService also drains active handles on application shutdown.
+        # Don't cancel an in-progress close just to meet the manager's budget.
+        if self._closing_tasks:
+            await asyncio.wait(tuple(self._closing_tasks), timeout=self._cleanup_timeout)
 
     async def _frozen_participants(
         self, login: str

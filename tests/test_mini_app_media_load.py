@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from scripts.mini_app_media_load import LoadLimits, ResourceStop, _FakeProvider, run_profile
 
@@ -83,6 +84,21 @@ class MiniAppMediaLoadTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(provider.child_usage()[1], 0.05)
             self.assertEqual(provider.children, {})
             self.assertEqual(provider.child_handles, {})
+
+    def test_child_disappears_before_asyncio_publishes_returncode(self):
+        provider = _FakeProvider(Path("."), "h264")
+        for pid in (10, 11):
+            provider.children[pid] = SimpleNamespace(returncode=None)
+        provider.child_cpu_seen[10] = .25
+        with patch("scripts.mini_app_media_load._child_usage",
+                   side_effect=[ProcessLookupError(), (1024, .5)]):
+            rss, cpu = provider.child_usage()
+        self.assertEqual(rss, 1024)
+        self.assertGreaterEqual(cpu, .75)
+        self.assertEqual(provider.child_rss_peak, 1024)
+        with patch("scripts.mini_app_media_load._child_usage", side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                provider.child_usage()
 
     async def test_no_external_database_or_telegram_target_argument(self):
         with self.assertRaises(ValueError):

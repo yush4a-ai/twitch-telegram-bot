@@ -141,6 +141,7 @@ class ControlledSession:
         )
 
     async def close(self) -> None:
+        self.provider.close_started.append(self.key.physical_stream_id)
         gate = self.provider.close_gate_by_physical.get(self.key.physical_stream_id)
         if gate is not None:
             while not gate.is_set():
@@ -164,6 +165,7 @@ class ControlledProvider:
         self.create_calls: list[tuple[object, object]] = []
         self.released: list[object] = []
         self.closed: list[object] = []
+        self.close_started: list[str] = []
         self.outcomes: deque[object] = deque()
         self.default_outcome: object = None
         self.open_error: BaseException | None = None
@@ -1042,6 +1044,63 @@ class PreviewRuntimeCase(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_slow_session_close_survives_handoff_and_releases_once(self) -> None:
+        await self.seed(101)
+        gate = asyncio.Event()
+        self.provider.close_gate_by_physical["physical-A"] = gate
+        manager = self.manager(timeout=5)
+        try:
+            await self.start_online(manager)
+            await _wait_until(lambda: "physical-A" in self.provider.close_started)
+            # The next round must be schedulable after the short handoff wait,
+            # even if the underlying capture is still stopping.
+            await _wait_until(lambda: bool(self.clock.sleeps), turns=3000)
+            self.assertEqual(self.provider.closed, [])
+            self.assertIsNone(manager.health_snapshot()["last_error"])
+        finally:
+            gate.set()
+            await manager.shutdown()
+        self.assertEqual(self.provider.close_started, ["physical-A"])
+        self.assertEqual([key.physical_stream_id for key in self.provider.closed], ["physical-A"])
+        self.assertFalse(manager._closing_tasks)
+
+    async def test_new_stream_can_start_while_previous_close_finishes(self) -> None:
+        await self.seed(101)
+        gate = asyncio.Event()
+        self.provider.close_gate_by_physical["physical-A"] = gate
+        manager = self.manager(timeout=5)
+        try:
+            await self.start_online(manager)
+            await _wait_until(lambda: "physical-A" in self.provider.close_started)
+            manager.observe_cycle((self.observation(physical="physical-B"),))
+            await _wait_until(lambda: len(self.provider.create_calls) == 2)
+            self.assertEqual(self.provider.create_calls[-1][0].physical_stream_id, "physical-B")
+        finally:
+            gate.set()
+            await manager.shutdown()
+        self.assertCountEqual([key.physical_stream_id for key in self.provider.closed],
+                              ["physical-A", "physical-B"])
+
+    async def test_timed_out_release_finishes_before_viewer_session_close(self) -> None:
+        await self.seed(101)
+        gate = asyncio.Event()
+        self.provider.release_gate_by_login["channel"] = gate
+        self.provider.ignore_release_cancellation = True
+        self.provider.reject_release_after_close = True
+        self.provider.default_outcome = LocalAnimation(Path("slow-release.mp4"), 6)
+        manager = self.manager(timeout=0.1)
+        try:
+            await self.start_online(manager)
+            await _wait_until(self.provider.release_entered.is_set)
+            await _wait_until(lambda: manager.health_snapshot()["last_error"] == "TimeoutError")
+            await _settle()
+            self.assertEqual(self.provider.close_started, [])
+        finally:
+            gate.set()
+            await manager.shutdown()
+        self.assertEqual(self.provider.cleanup_events,
+                         [("release", "physical-A"), ("close", "physical-A")])
+
     async def test_shutdown_is_bounded_when_provider_close_suppresses_cancellation(self) -> None:
         await self.seed(101)
         close_gate = asyncio.Event()
@@ -1065,6 +1124,9 @@ class PreviewRuntimeCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(completed, "PreviewManager.shutdown() must be bounded")
         health = manager.health_snapshot()
+        self.assertEqual(health["last_error"], "TimeoutError")
+        self.assertFalse(manager._closing_tasks)
+        self.assertFalse(manager._late_provider_tasks)
         self.assertEqual(health["consumer_tasks"], 0)
         self.assertEqual(health["session_tasks"], 0)
         self.assertEqual(health["job_tasks"], 0)
