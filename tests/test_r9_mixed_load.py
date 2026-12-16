@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,8 +9,23 @@ from scripts.r9_mixed_load import CapacityLimit, run_mixed_profile
 
 
 class R9MixedLoadTests(unittest.IsolatedAsyncioTestCase):
-    async def test_two_rounds_keep_one_job_per_destination_and_recover_lease(self):
-        result = await run_mixed_profile(4, rounds=2, seed=7)
+    def test_two_rounds_keep_one_job_per_destination_and_recover_lease(self):
+        # Peak RSS includes previous tests for the lifetime of the process.
+        # Measure the profile with its own interpreter and the default limit.
+        completed = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import asyncio, json\n"
+                "from scripts.r9_mixed_load import run_mixed_profile\n"
+                "print(json.dumps(asyncio.run(run_mixed_profile(4, rounds=2, seed=7))))",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertGreater(result["peak_rss_bytes"], 0)
+        self.assertLessEqual(result["peak_rss_bytes"], 256 * 1024 * 1024)
         self.assertTrue(result["synthetic"])
         self.assertEqual(result["network_requests"], 0)
         self.assertEqual(result["destinations"], 4)

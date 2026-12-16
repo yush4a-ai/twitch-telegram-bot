@@ -102,7 +102,7 @@ class DeploymentPackagingTests(unittest.TestCase):
             if line.strip().lower().startswith("urllib3")
         ]
 
-        self.assertEqual(urllib3_requirements, ["urllib3==2.7.0"])
+        self.assertEqual(urllib3_requirements, ["urllib3==2.8.0"])
 
     def test_railpack_does_not_install_streamlink_a_second_time(self) -> None:
         serialized = json.dumps(self._config(), sort_keys=True).lower()

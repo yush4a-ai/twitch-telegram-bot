@@ -16,14 +16,14 @@ REQUIREMENTS = Path(__file__).resolve().parent.parent / "requirements.txt"
 # - streamlink 8.6.0: CVE-2026-92164 / GHSA-vf2x-4v53-pm7v — HTTPSession следует
 #   редиректу на file:// и отдаёт содержимое локального файла
 #   (https://security-tracker.debian.org/tracker/CVE-2026-92164, fixed in 8.6.0).
-# - aiohttp 3.14.3: CVE-2026-69243 (smuggling), CVE-2026-69244, CVE-2026-59881.
+# - aiohttp 3.14.4: pip-audit 16.12.2026, включая PYSEC-2026-4366 и PYSEC-2026-4400.
 # - cryptography 50.0.0: CVE-2026-69247 (Bleichenbacher в pkcs7).
-# - urllib3 2.7.0: CVE-2026-44431 / PYSEC-2026-141 (утечка заголовков при редиректе).
+# - urllib3 2.8.0: PYSEC-2026-4175, PYSEC-2026-4176, PYSEC-2026-4177.
 MINIMUM_SAFE = {
     "streamlink": (8, 6, 0),
-    "aiohttp": (3, 14, 3),
+    "aiohttp": (3, 14, 4),
     "cryptography": (50, 0, 0),
-    "urllib3": (2, 7, 0),
+    "urllib3": (2, 8, 0),
 }
 
 
